@@ -548,7 +548,7 @@ function showLocalTile(stream) {
 // aparece com o mouse em cima daquela tela específica — ver :hover no CSS).
 function viewersOverlayText(names) {
   if (!names || names.length === 0) return 'Ninguém assistindo';
-  return `Assistindo: ${names.join(', ')}`;
+  return `Assistindo:\n${names.join('\n')}`;
 }
 
 function updateViewersOverlay(tile, names) {
