@@ -1,28 +1,32 @@
-// Versão SERVIDOR: sempre hospeda a sala (é a sua). A versão que os amigos
-// recebem é electron/main-client.js — só conecta, nunca hospeda.
+// App desktop: nunca hospeda nada, sempre conecta direto no servidor de
+// sinalização hospedado (Render), sem tela de escolha nem campo de
+// endereço. Compartilhar tela funciona normalmente pra qualquer um que
+// abrir o app (cada pessoa compartilha a própria máquina).
 const { app, BrowserWindow } = require('electron');
 const path = require('path');
-const { startServer } = require('../server');
-const { setupAudioCaptureIpc, setupScreenSharePicker, trustCertificateFor, stopActiveCapture, setupAutoUpdater } = require('./shared');
+const { setupAudioCaptureIpc, setupScreenSharePicker, stopActiveCapture, setupAutoUpdater } = require('./shared');
 
 // No app desktop não faz sentido a política de autoplay do navegador
 // (bloquear som até um clique) — quem abriu o app já quer ver e ouvir. Sem
 // isso, o vídeo de quem assiste começaria sempre mudo até um clique manual.
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 
+// config.local.json (git-ignorado) permite apontar pra outro servidor em
+// dev, ex: "http://localhost:3000" — sem ele, cai no serviço público de
+// verdade em config.example.json.
+const { serverUrl: SERVER_URL } = (() => {
+  try {
+    return require('./config.local.json');
+  } catch {
+    return require('./config.example.json');
+  }
+})();
+
 let mainWindow;
 
 async function createWindow() {
-  trustCertificateFor(['localhost', '127.0.0.1']);
   setupScreenSharePicker(() => mainWindow);
   setupAudioCaptureIpc();
-
-  // Fora do Electron, o certificado fica junto do código-fonte (certs/).
-  // Empacotado num .exe, o código roda de dentro de um app.asar somente
-  // leitura — o certificado precisa ir pra uma pasta de dados real do
-  // usuário (%APPDATA%/.../certs), senão a primeira gravação falha.
-  const certDir = path.join(app.getPath('userData'), 'certs');
-  const { port } = await startServer({ port: 3000, certDir });
 
   mainWindow = new BrowserWindow({
     width: 1400,
@@ -39,7 +43,7 @@ async function createWindow() {
   });
 
   mainWindow.setMenuBarVisibility(false);
-  await mainWindow.loadURL(`https://localhost:${port}/`);
+  await mainWindow.loadURL(`${SERVER_URL}/`);
 }
 
 app.whenReady().then(createWindow).then(setupAutoUpdater);

@@ -7,18 +7,22 @@
     "start": "node server.js",
     "electron": "electron .",
     "dist": "electron-builder",
-    "dist:client": "electron-builder --config electron-builder.client.yml",
-    "release": "electron-builder --publish always",
-    "release:client": "electron-builder --config electron-builder.client.yml --publish always"
+    "release": "electron-builder --publish always"
   },
   "build": {
     "appId": "com.vjmendes.gatocall",
     "productName": "Gato Fazendo Call",
     "files": [
-      "server.js",
       "electron/**/*",
       "public/**/*",
       "package.json",
+      "!server.js",
+      "!node_modules/express/**/*",
+      "!node_modules/ws/**/*",
+      "!node_modules/selfsigned/**/*",
+      "!node_modules/pkijs/**/*",
+      "!node_modules/@peculiar/**/*",
+      "!node_modules/asn1js/**/*",
       "!node_modules/cmake-js/**/*",
       "!node_modules/node-addon-api/**/*"
     ],
