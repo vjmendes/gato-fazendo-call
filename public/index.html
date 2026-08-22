@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <title>Gato Fazendo Call</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="2" y="4" width="20" height="13" rx="2" />
+        <path d="M8 20h8M12 17v3" />
+      </svg>
+      <span class="brand-name"><strong>Gato Fazendo</strong> Call</span>
+      <span class="status-pill">
+        <span class="status-dot" id="status-dot"></span>
+        <span id="status-text">Conectando...</span>
+      </span>
+    </div>
+    <div class="topbar-actions">
+      <input id="name-input" class="name-input" maxlength="40" placeholder="Seu nome" />
+      <button id="switch-share" class="btn btn-switch" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">
+          <polyline points="23 4 23 10 17 10" />
+          <polyline points="1 20 1 14 7 14" />
+          <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+        </svg>
+        Alterar
+      </button>
+      <button id="share" class="btn btn-primary">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="16" height="16">
+          <rect x="2" y="4" width="20" height="13" rx="2" />
+          <path d="M8 20h8M12 17v3" />
+        </svg>
+        Compartilhar Tela
+      </button>
+    </div>
+  </header>
+
+  <div class="layout">
+    <main class="stage" id="stage">
+      <div class="empty-state" id="empty-state">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" width="56" height="56">
+          <rect x="2" y="4" width="20" height="13" rx="2" />
+          <path d="M8 20h8M12 17v3" />
+        </svg>
+        <h2>Nenhuma tela em exibição</h2>
+        <p>Compartilhe sua tela acima, ou escolha "Assistir" numa transmissão na lista de participantes.</p>
+      </div>
+      <div class="grid" id="grid">
+        <div class="grid-row" id="grid-row-top"></div>
+        <div class="grid-row" id="grid-row-bottom"></div>
+      </div>
+    </main>
+
+    <aside class="participants">
+      <div class="participants-header">
+        <span>PARTICIPANTES</span>
+        <span id="participants-count">0 conectados</span>
+      </div>
+      <div class="participants-body">
+        <p class="participants-empty" id="participants-empty">Só você por aqui — mande o link pros seus amigos.</p>
+        <ul class="participants-list" id="participants-list"></ul>
+      </div>
+    </aside>
+  </div>
+
+  <script src="ice-servers.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

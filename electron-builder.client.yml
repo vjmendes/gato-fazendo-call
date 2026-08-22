@@ -1,0 +1,33 @@
+appId: com.vjmendes.gatocallcliente
+productName: Gato Fazendo Call Cliente
+extraMetadata:
+  main: electron/main-client.js
+files:
+  - electron/**/*
+  - public/**/*
+  - package.json
+  # O cliente nunca hospeda servidor: fora tudo que só server.js usa
+  # (Express/WS/geração de certificado HTTPS) — não faz falta pra quem só
+  # conecta e compartilha a própria tela.
+  - "!server.js"
+  - "!node_modules/express/**/*"
+  - "!node_modules/ws/**/*"
+  - "!node_modules/selfsigned/**/*"
+  - "!node_modules/pkijs/**/*"
+  - "!node_modules/@peculiar/**/*"
+  - "!node_modules/asn1js/**/*"
+  # Só usadas pra compilar o addon nativo em quem publica o pacote — o
+  # binário já vem pronto, então isso é peso morto em qualquer build.
+  - "!node_modules/cmake-js/**/*"
+  - "!node_modules/node-addon-api/**/*"
+asarUnpack:
+  - node_modules/loopback-capture/**/*
+  - node_modules/koffi/**/*
+win:
+  target: nsis
+  icon: electron/icon.ico
+publish:
+  provider: github
+  owner: vjmendes
+  repo: gato-fazendo-call
+  channel: client

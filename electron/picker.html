@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <title>Escolha o que compartilhar</title>
+  <style>
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body {
+      margin: 0;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      background: #0f1015;
+      color: #e8e8ec;
+      font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+      padding: 1.2rem;
+    }
+    h1 {
+      flex: 0 0 auto;
+      font-size: 1.1rem;
+      margin: 0 0 0.9rem;
+    }
+    .tabs {
+      flex: 0 0 auto;
+      display: flex;
+      gap: 0.5rem;
+      margin-bottom: 1rem;
+    }
+    .tab {
+      font: inherit;
+      font-size: 0.88rem;
+      background: #1a1b22;
+      border: 1px solid #22232b;
+      color: #9a9ba3;
+      padding: 0.5rem 1.1rem;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .tab:hover:not(.active) {
+      border-color: #3a3b42;
+      color: #c9cad3;
+    }
+    .tab.active {
+      background: #5865f2;
+      border-color: #5865f2;
+      color: white;
+    }
+    .grid {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 0.8rem;
+      align-content: start;
+    }
+    .empty {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #6b6c76;
+      font-size: 0.9rem;
+    }
+    .source {
+      font: inherit;
+      color: inherit;
+      background: #1a1b22;
+      border: 1px solid #22232b;
+      border-radius: 10px;
+      padding: 0.6rem;
+      cursor: pointer;
+      text-align: left;
+    }
+    .source:hover {
+      border-color: #5865f2;
+    }
+    .source img {
+      width: 100%;
+      aspect-ratio: 16 / 10;
+      object-fit: cover;
+      border-radius: 6px;
+      background: black;
+      display: block;
+      margin-bottom: 0.5rem;
+    }
+    .source span {
+      font-size: 0.85rem;
+      display: block;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  </style>
+</head>
+<body>
+  <h1>Escolha o que compartilhar</h1>
+  <div class="tabs">
+    <button class="tab active" data-type="window">Janela</button>
+    <button class="tab" data-type="screen">Tela</button>
+  </div>
+  <div class="grid" id="grid"></div>
+  <p class="empty" id="empty" hidden>Nenhuma fonte encontrada nessa aba.</p>
+
+  <script>
+    let allSources = [];
+    let activeType = 'window'; // começa em "Janela" — é o mais comum de compartilhar
+
+    const grid = document.getElementById('grid');
+    const emptyEl = document.getElementById('empty');
+    const tabs = document.querySelectorAll('.tab');
+
+    function sourceType(id) {
+      return id.startsWith('screen:') ? 'screen' : 'window';
+    }
+
+    function render() {
+      const filtered = allSources.filter((s) => sourceType(s.id) === activeType);
+      const isEmpty = filtered.length === 0;
+      grid.hidden = isEmpty;
+      emptyEl.hidden = !isEmpty;
+
+      grid.innerHTML = '';
+      filtered.forEach((s) => {
+        const btn = document.createElement('button');
+        btn.className = 'source';
+        btn.innerHTML = `<img src="${s.thumbnail}" alt="" /><span>${s.name}</span>`;
+        btn.addEventListener('click', () => window.picker.choose(s.id));
+        grid.appendChild(btn);
+      });
+    }
+
+    tabs.forEach((tab) => {
+      tab.addEventListener('click', () => {
+        activeType = tab.dataset.type;
+        tabs.forEach((t) => t.classList.toggle('active', t === tab));
+        render();
+      });
+    });
+
+    window.picker.onSources((sources) => {
+      allSources = sources;
+      render();
+    });
+  </script>
+</body>
+</html>

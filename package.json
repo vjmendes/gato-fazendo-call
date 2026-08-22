@@ -1,0 +1,54 @@
+{
+  "name": "gato-fazendo-call",
+  "version": "1.2.0",
+  "description": "Compartilhamento de tela simples via WebRTC, com sinalizacao propria.",
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "node server.js",
+    "electron": "electron .",
+    "dist": "electron-builder",
+    "dist:client": "electron-builder --config electron-builder.client.yml",
+    "release": "electron-builder --publish always",
+    "release:client": "electron-builder --config electron-builder.client.yml --publish always"
+  },
+  "build": {
+    "appId": "com.vjmendes.gatocall",
+    "productName": "Gato Fazendo Call",
+    "files": [
+      "server.js",
+      "electron/**/*",
+      "public/**/*",
+      "package.json",
+      "!node_modules/cmake-js/**/*",
+      "!node_modules/node-addon-api/**/*"
+    ],
+    "asarUnpack": [
+      "node_modules/loopback-capture/**/*",
+      "node_modules/koffi/**/*"
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "electron/icon.ico"
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "vjmendes",
+      "repo": "gato-fazendo-call"
+    }
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.9",
+    "express": "^4.19.2",
+    "koffi": "^3.1.6",
+    "loopback-capture": "^2.0.0",
+    "selfsigned": "^5.5.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "electron": "^41.7.1",
+    "electron-builder": "^26.15.7"
+  },
+  "overrides": {
+    "@noble/hashes": "1.8.0"
+  }
+}
