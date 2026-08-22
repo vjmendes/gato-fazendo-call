@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: gato-fazendo-call
+    runtime: node
+    plan: free
+    buildCommand: npm install --no-save express ws
+    startCommand: node server.js
+    envVars:
+      - key: NO_TLS
+        value: "1"

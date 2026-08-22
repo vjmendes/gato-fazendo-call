@@ -1,4 +1,5 @@
 const express = require('express');
+const http = require('http');
 const https = require('https');
 const { WebSocketServer } = require('ws');
 const crypto = require('crypto');
@@ -146,9 +147,15 @@ function handleConnection(ws) {
   });
 }
 
+// Atrás de um proxy que já termina HTTPS de verdade (ex: Render), gerar
+// certificado autoassinado é desnecessário e o navegador do amigo já
+// confiaria sem aviso nenhum. NO_TLS=1 pula isso e serve HTTP puro pro
+// proxy repassar; sem essa env var o comportamento é o de sempre
+// (certificado autoassinado, usado por quem hospeda localmente).
 async function startServer({ port = process.env.PORT || 3000, certDir = path.join(__dirname, 'certs') } = {}) {
-  const { key, cert } = await ensureCertificate(certDir);
-  const server = https.createServer({ key, cert }, app);
+  const server = process.env.NO_TLS === '1'
+    ? http.createServer(app)
+    : https.createServer(await ensureCertificate(certDir), app);
   const wss = new WebSocketServer({ server });
 
   wss.on('connection', handleConnection);
@@ -174,11 +181,16 @@ async function startServer({ port = process.env.PORT || 3000, certDir = path.joi
 }
 
 if (require.main === module) {
+  const noTls = process.env.NO_TLS === '1';
   startServer()
     .then(({ port }) => {
-      console.log(`Servidor rodando em https://localhost:${port}`);
-      console.log('Para amigos fora da sua rede local, configure port forwarding no roteador para esta porta (ou use o Radmin VPN).');
-      console.log('Como o certificado é autoassinado, cada pessoa vai ver um aviso de segurança na primeira vez — é esperado, basta continuar.');
+      console.log(`Servidor rodando em ${noTls ? 'http' : 'https'}://localhost:${port}`);
+      if (noTls) {
+        console.log('NO_TLS=1: sem certificado próprio, TLS fica a cargo do proxy na frente (ex: Render).');
+      } else {
+        console.log('Para amigos fora da sua rede local, configure port forwarding no roteador para esta porta (ou use o Radmin VPN).');
+        console.log('Como o certificado é autoassinado, cada pessoa vai ver um aviso de segurança na primeira vez — é esperado, basta continuar.');
+      }
     })
     .catch((err) => {
       console.error('Falha ao iniciar o servidor:', err);
