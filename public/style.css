@@ -69,10 +69,10 @@ button:disabled {
 }
 
 .brand-icon {
-  width: 20px;
-  height: 20px;
-  color: #5865f2;
+  width: 22px;
+  height: 22px;
   flex-shrink: 0;
+  display: block;
 }
 
 .brand-name {
@@ -324,6 +324,22 @@ video:fullscreen {
   gap: 0.4rem;
 }
 
+/* Controles (mutar/volume/tela cheia/fechar) só aparecem com o mouse em
+   cima daquela tela específica — mesmo esquema do overlay de "quem está
+   assistindo" logo acima. */
+.icon-btn.close-tile,
+.video-overlay {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s ease;
+}
+
+.video-wrap:hover .icon-btn.close-tile,
+.video-wrap:hover .video-overlay {
+  opacity: 1;
+  pointer-events: auto;
+}
+
 /* "Quem está assistindo": só aparece com o mouse em cima DAQUELA tela
    específica (:hover no .video-wrap dela, não afeta as outras). */
 .viewers-overlay {
@@ -384,18 +400,62 @@ video:fullscreen {
   border-radius: 12px;
   background: #16171d;
   overflow: hidden;
+  transition: flex-basis 0.15s ease, width 0.15s ease;
+}
+
+.participants.collapsed {
+  flex: 0 0 2.75rem;
+  width: 2.75rem;
+}
+
+.participants.collapsed .participants-body {
+  display: none;
 }
 
 .participants-header {
   flex: 0 0 auto;
   display: flex;
+  align-items: center;
   justify-content: space-between;
-  padding: 0.7rem 1rem;
+  gap: 0.5rem;
+  padding: 0.6rem 0.6rem 0.6rem 1rem;
   font-size: 0.72rem;
   font-weight: 700;
   letter-spacing: 0.04em;
   color: #6b6c76;
   border-bottom: 1px solid #22232b;
+}
+
+.participants.collapsed .participants-header {
+  justify-content: center;
+  padding: 0.6rem 0;
+}
+
+.participants-header-labels {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.participants.collapsed .participants-header-labels {
+  display: none;
+}
+
+.participants-toggle {
+  width: 26px;
+  height: 26px;
+  flex-shrink: 0;
+}
+
+.participants-toggle svg {
+  transition: transform 0.15s ease;
+}
+
+.participants.collapsed .participants-toggle svg {
+  transform: rotate(180deg);
 }
 
 .participants-body {

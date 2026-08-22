@@ -8,10 +8,7 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <rect x="2" y="4" width="20" height="13" rx="2" />
-        <path d="M8 20h8M12 17v3" />
-      </svg>
+      <img class="brand-icon" src="logo.png" alt="" />
       <span class="brand-name"><strong>Gato Fazendo</strong> Call</span>
       <span class="status-pill">
         <span class="status-dot" id="status-dot"></span>
@@ -54,10 +51,15 @@
       </div>
     </main>
 
-    <aside class="participants">
+    <aside class="participants" id="participants-panel">
       <div class="participants-header">
-        <span>PARTICIPANTES</span>
-        <span id="participants-count">0 conectados</span>
+        <div class="participants-header-labels">
+          <span>PARTICIPANTES</span>
+          <span id="participants-count">0 conectados</span>
+        </div>
+        <button id="toggle-participants" class="icon-btn participants-toggle" title="Ocultar lista de participantes">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14"><polyline points="9 18 15 12 9 6"/></svg>
+        </button>
       </div>
       <div class="participants-body">
         <p class="participants-empty" id="participants-empty">Só você por aqui — mande o link pros seus amigos.</p>

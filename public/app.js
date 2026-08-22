@@ -20,9 +20,16 @@ const statusDotEl = document.getElementById('status-dot');
 const statusTextEl = document.getElementById('status-text');
 const stageEl = document.getElementById('stage');
 const gridEl = document.getElementById('grid');
+const participantsPanelEl = document.getElementById('participants-panel');
+const toggleParticipantsBtn = document.getElementById('toggle-participants');
 const participantsCountEl = document.getElementById('participants-count');
 const participantsEmptyEl = document.getElementById('participants-empty');
 const participantsListEl = document.getElementById('participants-list');
+
+toggleParticipantsBtn.addEventListener('click', () => {
+  const collapsed = participantsPanelEl.classList.toggle('collapsed');
+  toggleParticipantsBtn.title = collapsed ? 'Mostrar lista de participantes' : 'Ocultar lista de participantes';
+});
 
 let myId = null;
 let myName = localStorage.getItem('displayName') || `Convidado-${Math.random().toString(16).slice(2, 6)}`;
@@ -55,6 +62,44 @@ const viewersByPeer = new Map(); // peerId -> nomes de quem assiste a transmiss�
 
 function sendWS(msg) {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+}
+
+// Alertinha estilo Discord quando alguém começa a compartilhar a tela —
+// duas notas curtas via Web Audio API, sem precisar de um arquivo de áudio.
+// Volume baixo de propósito (0.12 de ganho), só pra chamar atenção sem
+// assustar ninguém.
+let alertAudioCtx = null;
+function ensureAlertAudioContext() {
+  if (!alertAudioCtx) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    alertAudioCtx = new Ctx();
+  }
+  if (alertAudioCtx.state === 'suspended') alertAudioCtx.resume().catch(() => {});
+  return alertAudioCtx;
+}
+document.addEventListener('pointerdown', ensureAlertAudioContext, { once: true });
+
+function playShareAlertSound() {
+  try {
+    const ctx = ensureAlertAudioContext();
+    const now = ctx.currentTime;
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0, now);
+    gain.gain.linearRampToValueAtTime(0.12, now + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.35);
+    gain.connect(ctx.destination);
+
+    [[659.25, now], [987.77, now + 0.09]].forEach(([freq, start]) => {
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+      osc.connect(gain);
+      osc.start(start);
+      osc.stop(start + 0.3);
+    });
+  } catch {
+    // Web Audio indisponível/bloqueada — sem som, sem quebrar o resto.
+  }
 }
 
 function setConnectionStatus(state) {
@@ -110,6 +155,7 @@ async function handleMessage(event) {
     const entry = peerConnections.get(msg.id);
     if (entry) {
       entry.sharing = msg.sharing;
+      if (msg.sharing) playShareAlertSound();
       if (!msg.sharing) {
         entry.watching = false;
         entry.stream = null;
