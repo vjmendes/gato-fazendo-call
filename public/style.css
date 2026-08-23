@@ -254,7 +254,7 @@ button:disabled {
 }
 
 .grid.spotlight #grid-row-bottom {
-  flex: 0 0 44px;
+  flex: 0 0 132px;
   justify-content: flex-start;
   overflow-x: auto;
   overflow-y: hidden;
