@@ -20,6 +20,11 @@ const statusDotEl = document.getElementById('status-dot');
 const statusTextEl = document.getElementById('status-text');
 const stageEl = document.getElementById('stage');
 const gridEl = document.getElementById('grid');
+const exitSpotlightBtn = document.getElementById('exit-spotlight');
+exitSpotlightBtn.addEventListener('click', () => {
+  spotlightTileId = null;
+  relayoutGrid();
+});
 const participantsPanelEl = document.getElementById('participants-panel');
 const toggleParticipantsBtn = document.getElementById('toggle-participants');
 const participantsCountEl = document.getElementById('participants-count');
@@ -576,6 +581,7 @@ function relayoutGrid() {
 
   const mainTile = n > 1 ? tiles.find((t) => t.id === spotlightTileId) : null;
   gridEl.classList.toggle('spotlight', !!mainTile);
+  exitSpotlightBtn.hidden = !mainTile;
 
   if (mainTile) {
     const others = tiles.filter((t) => t !== mainTile);

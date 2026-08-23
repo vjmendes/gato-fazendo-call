@@ -244,23 +244,23 @@ button:disabled {
    sozinha pra #grid-row-top (quase toda a área), e as demais viram
    miniaturas lado a lado em #grid-row-bottom, com altura fixa e scroll
    horizontal se não couberem todas. */
-.grid.spotlight .grid-row-top {
+.grid.spotlight #grid-row-top {
   flex: 1 1 auto;
 }
 
-.grid.spotlight .grid-row-top .tile {
+.grid.spotlight #grid-row-top .tile {
   flex: 1 1 auto;
   width: 100%;
 }
 
-.grid.spotlight .grid-row-bottom {
+.grid.spotlight #grid-row-bottom {
   flex: 0 0 44px;
   justify-content: flex-start;
   overflow-x: auto;
   overflow-y: hidden;
 }
 
-.grid.spotlight .grid-row-bottom .tile {
+.grid.spotlight #grid-row-bottom .tile {
   flex: 0 0 auto;
   width: auto;
   height: 100%;
@@ -268,9 +268,16 @@ button:disabled {
   padding: 0.35rem;
 }
 
-.grid.spotlight .grid-row-bottom .tile-label,
-.grid.spotlight .grid-row-bottom .tile-status {
+.grid.spotlight #grid-row-bottom .tile-label,
+.grid.spotlight #grid-row-bottom .tile-status {
   display: none;
+}
+
+.exit-spotlight-btn {
+  position: absolute;
+  top: 0.75rem;
+  left: 0.75rem;
+  z-index: 1;
 }
 
 .video-wrap {
