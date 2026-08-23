@@ -512,13 +512,11 @@ video:fullscreen {
   flex-shrink: 0;
 }
 
-.participants-list .tag {
-  font-size: 0.72rem;
+.participants-list .tag-icon {
+  display: flex;
+  align-items: center;
   color: #5865f2;
-  background: rgba(88, 101, 242, 0.15);
-  border-radius: 999px;
-  padding: 0.15rem 0.55rem;
-  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .participants-list .watch-btn {

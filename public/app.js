@@ -614,6 +614,9 @@ const ICON_VOLUME_ON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColo
 const ICON_VOLUME_OFF = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/></svg>';
 const ICON_EXPAND = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="15" height="15"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>';
 const ICON_CLOSE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+// Indicador de "compartilhando" na lista de participantes — mesmo ícone de
+// monitor que já usávamos no cabeçalho antes de trocar pelo logo.
+const ICON_SHARING = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="14" height="14"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 20h8M12 17v3"/></svg>';
 
 function showRemoteTile(peerId, name, stream) {
   let tile = document.getElementById(tileId(peerId));
@@ -746,13 +749,13 @@ function renderParticipants() {
   participantsCountEl.textContent = `${others.length + 1} conectado(s)`;
   participantsEmptyEl.style.display = others.length === 0 ? 'block' : 'none';
 
-  const selfRow = `<li><span class="dot"></span><span class="name" title="${escapeHtml(myName)} (você)">${escapeHtml(myName)} (você)</span>${sharing ? '<span class="tag">compartilhando</span>' : ''}</li>`;
+  const selfRow = `<li><span class="dot"></span><span class="name" title="${escapeHtml(myName)} (você)">${escapeHtml(myName)} (você)</span>${sharing ? `<span class="tag-icon" title="Compartilhando tela">${ICON_SHARING}</span>` : ''}</li>`;
 
   const otherRows = others.map(([peerId, entry]) => {
     let extra = '';
     if (entry.sharing) {
       extra = entry.watching
-        ? `<span class="tag">compartilhando</span><button class="watch-btn stop" data-peer="${peerId}" data-action="stop">Parar</button>`
+        ? `<span class="tag-icon" title="Compartilhando tela">${ICON_SHARING}</span><button class="watch-btn stop" data-peer="${peerId}" data-action="stop">Parar</button>`
         : `<button class="watch-btn" data-peer="${peerId}" data-action="watch">▶ Assistir</button>`;
     }
     return `<li><span class="dot"></span><span class="name" title="${escapeHtml(entry.name)}">${escapeHtml(entry.name)}</span>${extra}</li>`;
