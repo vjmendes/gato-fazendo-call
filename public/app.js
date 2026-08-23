@@ -56,6 +56,16 @@ let localStream = null;
 let sharing = false;
 const peerConnections = new Map(); // peerId -> { pc, polite, name, sharing, makingOffer, ignoreOffer, handleSignal }
 
+// Clicar numa tela com mais de uma em exibição a coloca em foco (quase toda
+// a área do stage), com as outras em miniatura embaixo — clicar de novo na
+// tela em foco volta pra grade normal. Guarda o id do elemento .tile.
+let spotlightTileId = null;
+function toggleSpotlight(tileElementId) {
+  if (gridEl.querySelectorAll('.tile').length <= 1) return;
+  spotlightTileId = spotlightTileId === tileElementId ? null : tileElementId;
+  relayoutGrid();
+}
+
 // Quem está assistindo o quê, pro overlay "quem está vendo" nos tiles.
 let myViewerNames = []; // nomes de quem assiste a MINHA transmissão
 const viewersByPeer = new Map(); // peerId -> nomes de quem assiste a transmissão DESSE peer
@@ -556,13 +566,26 @@ function updateStageVisibility() {
 // Organiza as transmissões em até 2 linhas, sempre do mesmo tamanho: 1 tela
 // ocupa tudo; a partir de 2, metade em cima e metade embaixo (a linha de
 // cima leva o excedente ímpar) — 2 -> 1+1, 3 -> 2+1, 4 -> 2+2, 5 -> 3+2, etc.
+// Com uma tela em foco (spotlightTileId), foge desse esquema: ela sozinha
+// ocupa a linha de cima (quase tudo), as demais viram miniaturas na de baixo.
 function relayoutGrid() {
   const topRow = document.getElementById('grid-row-top');
   const bottomRow = document.getElementById('grid-row-bottom');
   const tiles = Array.from(gridEl.querySelectorAll('.tile'));
   const n = tiles.length;
-  const topCount = n <= 1 ? n : Math.ceil(n / 2);
 
+  const mainTile = n > 1 ? tiles.find((t) => t.id === spotlightTileId) : null;
+  gridEl.classList.toggle('spotlight', !!mainTile);
+
+  if (mainTile) {
+    const others = tiles.filter((t) => t !== mainTile);
+    topRow.appendChild(mainTile);
+    others.forEach((t) => bottomRow.appendChild(t));
+    gridEl.style.setProperty('--cols', 1);
+    return;
+  }
+
+  const topCount = n <= 1 ? n : Math.ceil(n / 2);
   tiles.slice(0, topCount).forEach((t) => topRow.appendChild(t));
   tiles.slice(topCount).forEach((t) => bottomRow.appendChild(t));
 
@@ -583,6 +606,7 @@ function showLocalTile(stream) {
     tile.id = 'tile-local';
     tile.innerHTML = `<div class="video-wrap"><video autoplay muted playsinline></video><div class="viewers-overlay"></div></div><div class="tile-label"></div>`;
     gridEl.prepend(tile);
+    tile.querySelector('video').addEventListener('click', () => toggleSpotlight(tile.id));
   }
   tile.querySelector('.tile-label').textContent = `${myName} (compartilhando)`;
   tile.querySelector('video').srcObject = stream;
@@ -603,6 +627,7 @@ function updateViewersOverlay(tile, names) {
 }
 
 function removeLocalTile() {
+  if (spotlightTileId === 'tile-local') spotlightTileId = null;
   const tile = document.getElementById('tile-local');
   if (tile) tile.remove();
   updateStageVisibility();
@@ -647,6 +672,7 @@ function showRemoteTile(peerId, name, stream) {
       if (request) request.call(video);
     };
     video.ondblclick = () => fsBtn.click();
+    video.addEventListener('click', () => toggleSpotlight(tile.id));
 
     tile.querySelector('.close-tile').onclick = () => {
       const entry = peerConnections.get(peerId);
@@ -737,7 +763,9 @@ function startPlayback(tile, video, peerId) {
 }
 
 function removeTile(peerId) {
-  const tile = document.getElementById(tileId(peerId));
+  const id = tileId(peerId);
+  if (spotlightTileId === id) spotlightTileId = null;
+  const tile = document.getElementById(id);
   if (tile) tile.remove();
   updateStageVisibility();
 }
