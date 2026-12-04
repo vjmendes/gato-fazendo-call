@@ -126,7 +126,14 @@
       filtered.forEach((s) => {
         const btn = document.createElement('button');
         btn.className = 'source';
-        btn.innerHTML = `<img src="${s.thumbnail}" alt="" /><span>${s.name}</span>`;
+        // Título de janela vem de qualquer programa aberto — entra como texto,
+        // nunca como HTML.
+        const img = document.createElement('img');
+        img.src = s.thumbnail;
+        img.alt = '';
+        const label = document.createElement('span');
+        label.textContent = s.name;
+        btn.append(img, label);
         btn.addEventListener('click', () => window.picker.choose(s.id));
         grid.appendChild(btn);
       });

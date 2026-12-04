@@ -135,6 +135,34 @@ button:disabled {
   border-color: #5865f2;
 }
 
+.select {
+  font: inherit;
+  font-size: 0.82rem;
+  background: #1a1b22;
+  border: 1px solid #22232b;
+  color: #e8e8ec;
+  border-radius: 8px;
+  padding: 0.5rem 0.5rem;
+  cursor: pointer;
+}
+
+.select:focus {
+  outline: none;
+  border-color: #5865f2;
+}
+
+.stats-toggle {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: #1a1b22;
+  border-color: #22232b;
+}
+
+.stats-toggle.active {
+  background: #5865f2;
+}
+
 .btn {
   display: flex;
   align-items: center;
@@ -406,6 +434,33 @@ video:fullscreen {
 
 .video-wrap:hover .viewers-overlay {
   opacity: 1;
+}
+
+/* Estatísticas (botão de gráfico no topo): ficam sempre visíveis, sem
+   precisar de hover, no canto inferior esquerdo de cada tela. */
+.stats-overlay {
+  position: absolute;
+  left: 0.5rem;
+  bottom: 0.5rem;
+  max-width: calc(100% - 1rem);
+  max-height: calc(100% - 3rem);
+  overflow: hidden;
+  padding: 0.25rem 0.55rem;
+  background: rgba(15, 16, 21, 0.78);
+  color: #e8e8ec;
+  font: 0.7rem/1.45 ui-monospace, Consolas, monospace;
+  border-radius: 6px;
+  white-space: pre;
+  pointer-events: none;
+  display: none;
+}
+
+body.show-stats .stats-overlay:not(:empty) {
+  display: block;
+}
+
+.grid.spotlight #grid-row-bottom .stats-overlay {
+  display: none !important;
 }
 
 .volume-slider {

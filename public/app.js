@@ -1,17 +1,71 @@
-const MAX_BITRATE = 8_000_000; // ~8 Mbps, bom para 1080p60
-const CAPTURE_CONSTRAINTS = {
-  video: {
-    width: { ideal: 1920 },
-    height: { ideal: 1080 },
-    frameRate: { ideal: 60, max: 60 },
-  },
-  audio: {
-    echoCancellation: false,
-    noiseSuppression: false,
-    autoGainControl: false,
-  },
-  systemAudio: 'include',
+// --- Qualidade da transmissão ---
+// Resolução/fps são um TETO: telas menores que o preset não são ampliadas.
+// O bitrate é o máximo por espectador (cada um tem sua própria conexão).
+const QUALITY_PRESETS = {
+  '720p30': { label: '720p 30fps', width: 1280, height: 720, fps: 30, bitrate: 2_500_000 },
+  '1080p30': { label: '1080p 30fps', width: 1920, height: 1080, fps: 30, bitrate: 4_500_000 },
+  '1080p60': { label: '1080p 60fps', width: 1920, height: 1080, fps: 60, bitrate: 8_000_000 },
+  '1440p60': { label: '1440p 60fps', width: 2560, height: 1440, fps: 60, bitrate: 12_000_000 },
+  source: { label: 'Original 60fps', width: null, height: null, fps: 60, bitrate: 15_000_000 },
 };
+// "motion" (jogos/vídeo): sob falta de banda/CPU, reduz a resolução e mantém
+// a fluidez. "detail" (texto/código): mantém a nitidez e reduz os fps.
+const QUALITY_MODES = {
+  motion: { label: 'Fluidez (jogos/vídeo)', contentHint: 'motion', degradation: 'maintain-framerate' },
+  detail: { label: 'Nitidez (texto)', contentHint: 'detail', degradation: 'maintain-resolution' },
+};
+// Quem assiste uma tela em miniatura (modo em foco) recebe uma versão leve.
+const THUMBNAIL_ENCODING = { scaleResolutionDownBy: 3, maxFramerate: 15, maxBitrate: 600_000 };
+
+let qualityPresetKey = QUALITY_PRESETS[localStorage.getItem('qualityPreset')] ? localStorage.getItem('qualityPreset') : '1080p60';
+let qualityModeKey = QUALITY_MODES[localStorage.getItem('qualityMode')] ? localStorage.getItem('qualityMode') : 'motion';
+const currentPreset = () => QUALITY_PRESETS[qualityPresetKey];
+const currentMode = () => QUALITY_MODES[qualityModeKey];
+
+function videoConstraints(preset = currentPreset()) {
+  const c = { frameRate: { ideal: preset.fps, max: preset.fps } };
+  if (preset.width) {
+    c.width = { max: preset.width };
+    c.height = { max: preset.height };
+  }
+  return c;
+}
+
+const AUDIO_CAPTURE_CONSTRAINTS = {
+  echoCancellation: false,
+  noiseSuppression: false,
+  autoGainControl: false,
+};
+
+// Codec de vídeo preferido: o primeiro que tiver codificação por hardware
+// (placa de vídeo) neste PC. VP9 por software em 1080p60 é muito pesado pra
+// CPU, e com várias pessoas assistindo são várias codificações ao mesmo
+// tempo — sem hardware, cai pro VP8, que é bem mais leve.
+let preferredVideoCodec = 'video/VP8';
+const codecDetection = (async () => {
+  if (!navigator.mediaCapabilities?.encodingInfo) return;
+  for (const contentType of ['video/VP9', 'video/H264']) {
+    try {
+      const info = await navigator.mediaCapabilities.encodingInfo({
+        type: 'webrtc',
+        video: { contentType, width: 1920, height: 1080, bitrate: 8_000_000, framerate: 60 },
+      });
+      if (info.supported && info.powerEfficient) {
+        preferredVideoCodec = contentType;
+        break;
+      }
+    } catch {
+      // tipo não reconhecido por esse navegador — tenta o próximo
+    }
+  }
+  console.log('Codec de vídeo preferido:', preferredVideoCodec);
+})();
+
+// Uma única identidade de stream pra todas as trilhas que enviamos: assim,
+// do lado de quem assiste, vídeo e áudio (e trilhas de compartilhamentos
+// futuros) sempre chegam no MESMO MediaStream, mesmo se a trilha de áudio
+// for adicionada depois.
+const SEND_STREAM = new MediaStream();
 
 const nameInput = document.getElementById('name-input');
 const shareBtn = document.getElementById('share');
@@ -172,8 +226,9 @@ async function handleMessage(event) {
       entry.sharing = msg.sharing;
       if (msg.sharing) playShareAlertSound();
       if (!msg.sharing) {
+        // entry.stream continua: se a pessoa voltar a compartilhar, as trilhas
+        // novas chegam nesse mesmo stream (ver o evento 'track').
         entry.watching = false;
-        entry.stream = null;
         removeTile(msg.id);
       } else if (entry.watching) {
         // Já estava marcado como "assistindo" de antes (ex: a pessoa parou e
@@ -222,28 +277,46 @@ async function handleMessage(event) {
   }
 }
 
-function applyVideoBitrate(pc) {
-  const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
-  if (!sender) return;
-  const parameters = sender.getParameters();
-  if (!parameters.encodings) parameters.encodings = [{}];
-  parameters.encodings[0].maxBitrate = MAX_BITRATE;
-  sender.setParameters(parameters).catch(() => {});
+// Aplica no encoder da conexão com ESSE peer: bitrate/fps do preset (ou a
+// versão leve, se ele estiver vendo a gente em miniatura) e o que sacrificar
+// quando faltar banda/CPU. As chamadas são enfileiradas por peer porque
+// setParameters falha se duas rodarem em cima do mesmo getParameters.
+function applySenderParams(entry) {
+  entry.paramsChain = (entry.paramsChain || Promise.resolve()).then(async () => {
+    const sender = entry.videoSender;
+    if (!sender || !sender.track) return;
+    const params = sender.getParameters();
+    if (!params.encodings || params.encodings.length === 0) return; // ainda não negociado; reaplica depois
+    const preset = currentPreset();
+    const enc = params.encodings[0];
+    if (entry.remoteSmall) {
+      Object.assign(enc, THUMBNAIL_ENCODING);
+    } else {
+      enc.maxBitrate = preset.bitrate;
+      enc.maxFramerate = preset.fps;
+      enc.scaleResolutionDownBy = 1;
+    }
+    params.degradationPreference = currentMode().degradation;
+    try {
+      await sender.setParameters(params);
+    } catch (err) {
+      console.warn('setParameters falhou', err);
+    }
+  });
+  return entry.paramsChain;
 }
 
-// VP9 comprime melhor que o padrão (VP8) pro mesmo bitrate — ganho de
-// qualidade "de graça". Só aplica se o navegador suportar; nunca quebra o
-// compartilhamento se não suportar.
-function preferVp9(pc) {
+// Coloca o codec preferido (ver codecDetection) no topo da negociação. Só
+// aplica se o navegador suportar; nunca quebra o compartilhamento.
+function preferVideoCodec(transceiver) {
   try {
-    const transceiver = pc.getTransceivers().find((t) => t.sender.track && t.sender.track.kind === 'video');
-    if (!transceiver || !transceiver.setCodecPreferences) return;
-    const caps = RTCRtpSender.getCapabilities('video');
+    if (!transceiver?.setCodecPreferences) return;
+    const caps = RTCRtpReceiver.getCapabilities('video');
     if (!caps) return;
-    const vp9 = caps.codecs.filter((c) => /VP9/i.test(c.mimeType));
-    if (!vp9.length) return;
-    const rest = caps.codecs.filter((c) => !/VP9/i.test(c.mimeType));
-    transceiver.setCodecPreferences([...vp9, ...rest]);
+    const isPreferred = (c) => c.mimeType.toLowerCase() === preferredVideoCodec.toLowerCase();
+    const preferred = caps.codecs.filter(isPreferred);
+    if (!preferred.length) return;
+    transceiver.setCodecPreferences([...preferred, ...caps.codecs.filter((c) => !isPreferred(c))]);
   } catch {
     // sem suporte a setCodecPreferences — segue com o codec padrão
   }
@@ -252,25 +325,45 @@ function preferVp9(pc) {
 // Só manda vídeo/áudio pra quem realmente pediu pra assistir (economiza
 // upload de quem está compartilhando quando nem todo mundo está vendo), e só
 // manda áudio se a pessoa não tiver mutado a transmissão do nosso lado dela.
-function syncSenderTrack(pc, kind, desiredTrack) {
-  const sender = pc.getSenders().find((s) => s.track && s.track.kind === kind);
-  if (desiredTrack) {
-    if (sender) {
-      if (sender.track !== desiredTrack) sender.replaceTrack(desiredTrack);
-    } else {
-      pc.addTrack(desiredTrack, localStream);
-      if (kind === 'video') preferVp9(pc);
+// O sender de cada tipo é criado uma vez só; depois disso, ligar/desligar o
+// envio é só replaceTrack (track ou null) — sem renegociação, sem acumular
+// m-lines no SDP a cada clique em Assistir/mutar.
+function syncSenderTrack(entry, kind, desiredTrack) {
+  const key = kind === 'video' ? 'videoSender' : 'audioSender';
+  const sender = entry[key];
+  if (!sender) {
+    if (!desiredTrack) return;
+    entry[key] = entry.pc.addTrack(desiredTrack, SEND_STREAM);
+    if (kind === 'video') {
+      preferVideoCodec(entry.pc.getTransceivers().find((t) => t.sender === entry[key]));
+      applySenderParams(entry);
     }
-  } else if (sender) {
-    pc.removeTrack(sender);
+    return;
   }
+  if (sender.track === desiredTrack) return;
+  sender.replaceTrack(desiredTrack)
+    .then(() => { if (kind === 'video' && desiredTrack) applySenderParams(entry); })
+    .catch((err) => console.warn('replaceTrack falhou', err));
 }
 
 function syncTracksForPeer(entry) {
   const wantVideo = !!localStream && entry.remoteWatching;
   const wantAudio = wantVideo && !entry.remoteMuted;
-  syncSenderTrack(entry.pc, 'video', wantVideo ? localStream.getVideoTracks()[0] : null);
-  syncSenderTrack(entry.pc, 'audio', wantAudio ? localStream.getAudioTracks()[0] : null);
+  syncSenderTrack(entry, 'video', wantVideo ? localStream.getVideoTracks()[0] : null);
+  syncSenderTrack(entry, 'audio', wantAudio ? localStream.getAudioTracks()[0] || null : null);
+}
+
+// Pede pro outro lado mandar o áudio em estéreo e com bitrate de música: sem
+// isso o Opus vai mono ~32 kbps, ruim pra som de jogo/música. stereo=1 no
+// SDP que RECEBEMOS diz ao nosso encoder que o outro lado quer estéreo.
+function withOpusStereo(description) {
+  const match = description.sdp && description.sdp.match(/a=rtpmap:(\d+) opus\/48000\/2/i);
+  if (!match) return description;
+  const pt = match[1];
+  const sdp = description.sdp.replace(new RegExp(`a=fmtp:${pt} ([^\\r\\n]*)`, 'g'), (line, params) =>
+    /stereo=1/.test(params) ? line : `a=fmtp:${pt} ${params};stereo=1;sprop-stereo=1;maxaveragebitrate=128000`
+  );
+  return { type: description.type, sdp };
 }
 
 // Manda pra sala a lista atual de quem está assistindo A MINHA transmissão —
@@ -293,10 +386,13 @@ async function ensurePeerConnection(peerId, name) {
   const polite = myId > peerId;
   const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
   const entry = {
-    pc, polite, name, sharing: false, watching: false, stream: null, stopTimer: null,
+    pc, polite, name, sharing: false, watching: false, stream: null,
     makingOffer: false, ignoreOffer: false,
+    videoSender: null, audioSender: null, // criados na 1ª vez que esse peer pede pra assistir
     remoteWatching: false, // true quando ESSE peer pediu pra assistir a NOSSA transmissão
     remoteMuted: false, // true quando ESSE peer mutou a NOSSA transmissão do lado dele
+    remoteSmall: false, // true quando ESSE peer está vendo a NOSSA transmissão em miniatura
+    sentSmall: false, // o que avisamos a ESSE peer sobre ver a transmissão DELE em miniatura
   };
   peerConnections.set(peerId, entry);
 
@@ -304,7 +400,6 @@ async function ensurePeerConnection(peerId, name) {
     try {
       entry.makingOffer = true;
       await pc.setLocalDescription();
-      applyVideoBitrate(pc);
       sendWS({ type: 'signal', target: peerId, data: { description: pc.localDescription } });
     } catch (err) {
       console.error('Erro de negociação com', name, err);
@@ -326,31 +421,26 @@ async function ensurePeerConnection(peerId, name) {
   // mandando vídeo agora — como o envio é sob demanda (watchControl), a
   // trilha pode parar de chegar só porque EU parei de assistir, mesmo que a
   // pessoa continue compartilhando pra outros.
+  // Como o outro lado nunca remove as trilhas (só troca por null quando para
+  // de enviar), o stream recebido é o mesmo do início ao fim da conexão —
+  // inclusive entre um compartilhamento e outro da mesma pessoa.
   pc.addEventListener('track', (e) => {
-    if (entry.stopTimer) {
-      clearTimeout(entry.stopTimer);
-      entry.stopTimer = null;
-    }
-    entry.stream = e.streams[0];
+    entry.stream = e.streams[0] || entry.stream || new MediaStream([e.track]);
     if (entry.watching) showRemoteTile(peerId, entry.name, entry.stream);
+  });
 
-    e.streams[0].addEventListener('removetrack', () => {
-      if (entry.stream !== e.streams[0] || e.streams[0].getVideoTracks().length > 0) return;
-
-      // Trocar de fonte também remove a trilha antiga momentaneamente antes
-      // da nova chegar — espera um instante pra ver se é só isso antes de
-      // fechar o tile de vez.
-      entry.stopTimer = setTimeout(() => {
-        if (entry.stream !== e.streams[0]) return; // já chegou uma trilha nova nesse meio tempo
-        entry.stream = null;
-        removeTile(peerId);
-      }, 2000);
-    });
+  // Queda de rede (troca de Wi-Fi, oscilação): tenta reestabelecer o caminho
+  // da conexão em vez de deixar a transmissão morta.
+  pc.addEventListener('iceconnectionstatechange', () => {
+    if (pc.iceConnectionState === 'failed') {
+      console.warn(`ICE falhou com ${entry.name}, reiniciando`);
+      pc.restartIce();
+    }
   });
 
   pc.addEventListener('connectionstatechange', () => {
-    console.log(`peer ${name} connectionState:`, pc.connectionState);
-    if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+    console.log(`peer ${entry.name} connectionState:`, pc.connectionState);
+    if (pc.connectionState === 'closed') {
       entry.sharing = false;
       entry.watching = false;
       entry.stream = null;
@@ -366,6 +456,7 @@ async function ensurePeerConnection(peerId, name) {
   entry.handleSignal = async (data) => {
     if (data.watchControl) {
       entry.remoteWatching = !!data.watchControl.watching;
+      if (!entry.remoteWatching) entry.remoteSmall = false;
       syncTracksForPeer(entry);
       broadcastViewerList();
       return;
@@ -375,18 +466,23 @@ async function ensurePeerConnection(peerId, name) {
       syncTracksForPeer(entry);
       return;
     }
+    if (data.viewControl) {
+      entry.remoteSmall = !!data.viewControl.small;
+      applySenderParams(entry);
+      return;
+    }
     if (data.description) {
       const isOffer = data.description.type === 'offer';
       const collision = isOffer && (entry.makingOffer || pc.signalingState !== 'stable');
       entry.ignoreOffer = !entry.polite && collision;
       if (entry.ignoreOffer) return;
 
-      await pc.setRemoteDescription(data.description);
+      await pc.setRemoteDescription(withOpusStereo(data.description));
       if (isOffer) {
         await pc.setLocalDescription();
-        applyVideoBitrate(pc);
         sendWS({ type: 'signal', target: peerId, data: { description: pc.localDescription } });
       }
+      applySenderParams(entry);
     } else if (data.candidate) {
       try {
         await pc.addIceCandidate(data.candidate);
@@ -456,15 +552,61 @@ async function switchSharing() {
 // Abre o seletor de tela/janela e devolve o stream escolhido (ou null se
 // cancelado) — usado tanto pra começar a compartilhar quanto pra trocar.
 async function pickShareStream() {
+  let stream;
   if (window.desktop?.isElectron) {
-    return startSharingElectron();
+    stream = await startSharingElectron();
+  } else {
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: videoConstraints(),
+        audio: AUDIO_CAPTURE_CONSTRAINTS,
+        systemAudio: 'include',
+      });
+    } catch {
+      return null; // usuário cancelou o seletor
+    }
   }
-  try {
-    return await navigator.mediaDevices.getDisplayMedia(CAPTURE_CONSTRAINTS);
-  } catch {
-    return null; // usuário cancelou o seletor
+  if (stream) {
+    const videoTrack = stream.getVideoTracks()[0];
+    if (videoTrack) videoTrack.contentHint = currentMode().contentHint;
   }
+  return stream;
 }
+
+// Troca de qualidade/modo no meio da transmissão: ajusta a captura no lugar
+// (sem abrir o seletor de novo) e o encoder de cada conexão.
+async function applyQualityToCurrentShare() {
+  if (!localStream) return;
+  const videoTrack = localStream.getVideoTracks()[0];
+  if (videoTrack) {
+    videoTrack.contentHint = currentMode().contentHint;
+    try {
+      await videoTrack.applyConstraints(videoConstraints());
+    } catch (err) {
+      console.warn('applyConstraints falhou', err);
+    }
+  }
+  peerConnections.forEach((entry) => applySenderParams(entry));
+}
+
+const qualityPresetSelect = document.getElementById('quality-preset');
+const qualityModeSelect = document.getElementById('quality-mode');
+qualityPresetSelect.innerHTML = Object.entries(QUALITY_PRESETS)
+  .map(([key, p]) => `<option value="${key}">${p.label}</option>`).join('');
+qualityModeSelect.innerHTML = Object.entries(QUALITY_MODES)
+  .map(([key, m]) => `<option value="${key}">${m.label}</option>`).join('');
+qualityPresetSelect.value = qualityPresetKey;
+qualityModeSelect.value = qualityModeKey;
+qualityPresetSelect.addEventListener('change', () => {
+  qualityPresetKey = qualityPresetSelect.value;
+  localStorage.setItem('qualityPreset', qualityPresetKey);
+  applyQualityToCurrentShare();
+});
+qualityModeSelect.addEventListener('change', () => {
+  qualityModeKey = qualityModeSelect.value;
+  localStorage.setItem('qualityMode', qualityModeKey);
+  applyQualityToCurrentShare();
+});
 
 // No Electron, o seletor de fontes é o nosso próprio (electron/picker.html) —
 // o main process avisa qual PID foi escolhido (se for uma janela específica)
@@ -472,8 +614,6 @@ async function pickShareStream() {
 // processo à parte (ver startIsolatedAppAudio). Se for "tela inteira" (sem
 // PID único), o main já devolve o som do sistema junto com o vídeo.
 async function startSharingElectron() {
-  stopIsolatedAppAudio(); // encerra a captura de áudio isolada anterior, se houver
-
   let resolvedPid = null;
   window.desktop.onAudioSource((pid) => {
     resolvedPid = pid;
@@ -481,10 +621,14 @@ async function startSharingElectron() {
 
   let stream;
   try {
-    stream = await navigator.mediaDevices.getDisplayMedia({ video: CAPTURE_CONSTRAINTS.video, audio: true });
+    stream = await navigator.mediaDevices.getDisplayMedia({ video: videoConstraints(), audio: true });
   } catch {
-    return null;
+    return null; // cancelado: mantém a captura de áudio isolada atual (se for um "Alterar")
   }
+
+  // Só agora que uma fonte nova foi escolhida encerra a captura de áudio
+  // isolada anterior, se houver.
+  stopIsolatedAppAudio();
 
   if (resolvedPid) {
     const track = startIsolatedAppAudio(resolvedPid);
@@ -588,14 +732,27 @@ function relayoutGrid() {
     topRow.appendChild(mainTile);
     others.forEach((t) => bottomRow.appendChild(t));
     gridEl.style.setProperty('--cols', 1);
-    return;
+  } else {
+    const topCount = n <= 1 ? n : Math.ceil(n / 2);
+    tiles.slice(0, topCount).forEach((t) => topRow.appendChild(t));
+    tiles.slice(topCount).forEach((t) => bottomRow.appendChild(t));
+    gridEl.style.setProperty('--cols', Math.max(topCount, 1));
   }
 
-  const topCount = n <= 1 ? n : Math.ceil(n / 2);
-  tiles.slice(0, topCount).forEach((t) => topRow.appendChild(t));
-  tiles.slice(topCount).forEach((t) => bottomRow.appendChild(t));
+  sendViewHints(mainTile);
+}
 
-  gridEl.style.setProperty('--cols', Math.max(topCount, 1));
+// Avisa cada pessoa que compartilha se estamos vendo a tela dela em
+// miniatura — aí ela manda pra gente uma versão leve (THUMBNAIL_ENCODING)
+// em vez do 1080p60 inteiro, economizando o upload/CPU dela e a nossa banda.
+function sendViewHints(mainTile) {
+  peerConnections.forEach((entry, peerId) => {
+    const tile = document.getElementById(tileId(peerId));
+    const small = !!(mainTile && tile && tile !== mainTile);
+    if (entry.sentSmall === small) return;
+    entry.sentSmall = small;
+    sendWS({ type: 'signal', target: peerId, data: { viewControl: { small } } });
+  });
 }
 
 // --- Tiles de vídeo ---
@@ -610,7 +767,7 @@ function showLocalTile(stream) {
     tile = document.createElement('div');
     tile.className = 'tile';
     tile.id = 'tile-local';
-    tile.innerHTML = `<div class="video-wrap"><video autoplay muted playsinline></video><div class="viewers-overlay"></div></div><div class="tile-label"></div>`;
+    tile.innerHTML = `<div class="video-wrap"><video autoplay muted playsinline></video><div class="viewers-overlay"></div><div class="stats-overlay"></div></div><div class="tile-label"></div>`;
     gridEl.prepend(tile);
     tile.querySelector('video').addEventListener('click', () => toggleSpotlight(tile.id));
   }
@@ -659,6 +816,7 @@ function showRemoteTile(peerId, name, stream) {
       <div class="video-wrap">
         <video autoplay playsinline></video>
         <div class="viewers-overlay"></div>
+        <div class="stats-overlay"></div>
         <button class="icon-btn close-tile" title="Fechar">${ICON_CLOSE}</button>
         <div class="video-overlay">
           <button class="icon-btn mute" title="Ativar/desativar som">${ICON_VOLUME_OFF}</button>
@@ -813,6 +971,122 @@ function renderParticipants() {
       renderParticipants();
     });
   });
+}
+
+// --- Estatísticas (botão de gráfico no topo) ---
+// Mostra em cada tela o que está acontecendo de verdade com a transmissão:
+// resolução/fps efetivos, bitrate, codec (e se é por hardware), se a conexão
+// passa por um relay TURN e, do lado de quem compartilha, o que está
+// limitando a qualidade (CPU ou banda) — o principal dado pra diagnosticar lag.
+const toggleStatsBtn = document.getElementById('toggle-stats');
+let statsTimer = null;
+const prevBytes = new Map(); // id da estatística rtp -> { bytes, timestamp }
+
+toggleStatsBtn.addEventListener('click', () => {
+  const on = document.body.classList.toggle('show-stats');
+  toggleStatsBtn.classList.toggle('active', on);
+  toggleStatsBtn.title = on ? 'Ocultar estatísticas das transmissões' : 'Mostrar estatísticas das transmissões';
+  clearInterval(statsTimer);
+  statsTimer = null;
+  prevBytes.clear();
+  if (on) {
+    updateStats();
+    statsTimer = setInterval(updateStats, 1000);
+  }
+});
+
+function bitrateMbps(id, bytes, timestamp) {
+  const prev = prevBytes.get(id);
+  prevBytes.set(id, { bytes, timestamp });
+  if (!prev || timestamp <= prev.timestamp) return null;
+  return ((bytes - prev.bytes) * 8) / (timestamp - prev.timestamp) / 1000;
+}
+
+function connectionInfo(report, rtp) {
+  const transport = report.get(rtp.transportId);
+  let pair = transport && report.get(transport.selectedCandidatePairId);
+  if (!pair) {
+    report.forEach((s) => {
+      if (!pair && s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') pair = s;
+    });
+  }
+  if (!pair) return '?';
+  const local = report.get(pair.localCandidateId);
+  const remote = report.get(pair.remoteCandidateId);
+  const relay = local?.candidateType === 'relay' || remote?.candidateType === 'relay';
+  const rtt = pair.currentRoundTripTime != null ? ` · RTT ${Math.round(pair.currentRoundTripTime * 1000)}ms` : '';
+  return `${relay ? 'via TURN (relay)' : 'direto'}${rtt}`;
+}
+
+function codecInfo(report, rtp, implementation, powerEfficient) {
+  const codec = report.get(rtp.codecId)?.mimeType?.replace(/^video\//i, '') || '?';
+  const hw = powerEfficient === true ? 'HW' : powerEfficient === false ? 'SW' : implementation;
+  return hw ? `${codec} (${hw})` : codec;
+}
+
+function videoLine(rtp, mbps) {
+  const size = rtp.frameWidth ? `${rtp.frameWidth}×${rtp.frameHeight}` : '—';
+  const fps = rtp.framesPerSecond != null ? `${Math.round(rtp.framesPerSecond)}fps` : '—fps';
+  const rate = mbps != null ? `${mbps.toFixed(1)} Mbps` : '— Mbps';
+  return `${size} · ${fps} · ${rate}`;
+}
+
+const LIMITATION_LABELS = { none: 'nenhum', cpu: 'CPU', bandwidth: 'banda', other: 'outro' };
+
+async function outboundStatsText() {
+  const lines = [];
+  for (const entry of peerConnections.values()) {
+    if (!entry.remoteWatching || !entry.videoSender?.track) continue;
+    try {
+      const report = await entry.videoSender.getStats();
+      report.forEach((s) => {
+        if (s.type !== 'outbound-rtp' || s.kind !== 'video') return;
+        const mbps = bitrateMbps(s.id + entry.name, s.bytesSent, s.timestamp);
+        const limit = LIMITATION_LABELS[s.qualityLimitationReason] || s.qualityLimitationReason || '?';
+        lines.push(
+          `→ ${entry.name}${entry.remoteSmall ? ' (miniatura)' : ''}`,
+          `  ${videoLine(s, mbps)} · ${codecInfo(report, s, s.encoderImplementation, s.powerEfficientEncoder)}`,
+          `  ${connectionInfo(report, s)} · gargalo: ${limit}`
+        );
+      });
+    } catch {
+      // conexão fechando — ignora
+    }
+  }
+  return lines.length ? lines.join('\n') : 'Ninguém recebendo vídeo agora';
+}
+
+async function inboundStatsText(entry) {
+  const track = entry.stream?.getVideoTracks()[0];
+  const receiver = track && entry.pc.getReceivers().find((r) => r.track === track);
+  if (!receiver) return '';
+  try {
+    const report = await receiver.getStats();
+    let text = '';
+    report.forEach((s) => {
+      if (s.type !== 'inbound-rtp' || s.kind !== 'video') return;
+      const mbps = bitrateMbps(s.id + entry.name, s.bytesReceived, s.timestamp);
+      const lost = s.packetsLost || 0;
+      const lossPct = s.packetsReceived ? ((lost / (lost + s.packetsReceived)) * 100).toFixed(1) : '0.0';
+      text = [
+        `${videoLine(s, mbps)} · ${codecInfo(report, s, s.decoderImplementation, s.powerEfficientDecoder)}`,
+        `${connectionInfo(report, s)} · perda ${lossPct}% · travadas ${s.freezeCount ?? 0}`,
+      ].join('\n');
+    });
+    return text;
+  } catch {
+    return '';
+  }
+}
+
+async function updateStats() {
+  const localTile = document.getElementById('tile-local');
+  if (localTile) localTile.querySelector('.stats-overlay').textContent = await outboundStatsText();
+
+  for (const [peerId, entry] of peerConnections) {
+    const tile = document.getElementById(tileId(peerId));
+    if (tile) tile.querySelector('.stats-overlay').textContent = await inboundStatsText(entry);
+  }
 }
 
 function escapeHtml(str) {

@@ -3,11 +3,6 @@ const path = require('path');
 const { LoopbackCapture } = require('loopback-capture');
 const { getPidFromSourceId } = require('./window-audio');
 
-// Tudo aqui é igual pra quem hospeda e pra quem só conecta como cliente:
-// compartilhar a própria tela (com áudio isolado por app) funciona pros dois
-// lados, já que cada pessoa captura a própria máquina — só muda de onde a
-// janela principal carrega a página (ver main.js vs main-client.js).
-
 // --- Áudio isolado por app ---
 // O callback do setDisplayMediaRequestHandler do Electron só aceita 'loopback'
 // (som do sistema inteiro) como opção de áudio — não dá pra plugar uma
@@ -95,7 +90,8 @@ function setupScreenSharePicker(getMainWindow) {
       callback({}); // usuário cancelou
       return;
     }
-    const sources = await desktopCapturer.getSources({ types: ['screen', 'window'] });
+    // Só pra achar a fonte escolhida: sem miniaturas, que são caras de gerar.
+    const sources = await desktopCapturer.getSources({ types: ['screen', 'window'], thumbnailSize: { width: 0, height: 0 } });
     const chosen = sources.find((s) => s.id === sourceId);
     if (!chosen) {
       callback({});
@@ -120,24 +116,8 @@ function setupScreenSharePicker(getMainWindow) {
   });
 }
 
-// Como o certificado é autoassinado, o Chromium embutido no Electron
-// rejeitaria a conexão por padrão — confia especificamente nos hosts
-// esperados (localhost pra quem hospeda, o IP do servidor fixo pra quem só
-// conecta como cliente), sem desativar a verificação de certificado geral.
-function trustCertificateFor(hostnames) {
-  session.defaultSession.setCertificateVerifyProc((request, callback) => {
-    if (hostnames.includes(request.hostname)) {
-      callback(0); // 0 = confiar
-      return;
-    }
-    callback(-2); // -2 = usar verificação padrão do Chromium
-  });
-}
-
-// Cada variante (servidor/cliente) publica em um channel diferente do mesmo
-// repo GitHub (ver package.json e electron-builder.client.yml) — o
-// electron-updater já lê o channel certo do app-update.yml gerado no build,
-// então não precisa selecionar nada aqui.
+// Atualização automática pelas releases do GitHub (ver "publish" no
+// package.json).
 function setupAutoUpdater() {
   if (!app.isPackaged) return; // rodando via `npm run electron`: sem update.yml, checar só gera erro
 
@@ -147,4 +127,4 @@ function setupAutoUpdater() {
   });
 }
 
-module.exports = { setupAudioCaptureIpc, setupScreenSharePicker, trustCertificateFor, stopActiveCapture, setupAutoUpdater };
+module.exports = { setupAudioCaptureIpc, setupScreenSharePicker, stopActiveCapture, setupAutoUpdater };
