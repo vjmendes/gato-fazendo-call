@@ -1555,6 +1555,7 @@ function renderParticipants() {
 const toggleStatsBtn = document.getElementById('toggle-stats');
 let statsTimer = null;
 const prevBytes = new Map(); // id da estatística rtp -> { bytes, timestamp }
+const prevLoss = new Map(); // id da estatística rtp -> { lost, received }
 
 toggleStatsBtn.addEventListener('click', () => {
   const on = document.body.classList.toggle('show-stats');
@@ -1563,6 +1564,7 @@ toggleStatsBtn.addEventListener('click', () => {
   clearInterval(statsTimer);
   statsTimer = null;
   prevBytes.clear();
+  prevLoss.clear();
   if (on) {
     updateStats();
     statsTimer = setInterval(updateStats, 1000);
@@ -1574,6 +1576,21 @@ function bitrateMbps(id, bytes, timestamp) {
   prevBytes.set(id, { bytes, timestamp });
   if (!prev || timestamp <= prev.timestamp) return null;
   return ((bytes - prev.bytes) * 8) / (timestamp - prev.timestamp) / 1000;
+}
+
+// Perda no último intervalo (desde a leitura anterior), que é o que diz se a
+// rede está perdendo pacotes AGORA. O acumulado desde o início da transmissão
+// guarda para sempre qualquer rajada do começo (enquanto a conexão ainda
+// está acertando a banda) e fica alto mesmo com a imagem perfeita.
+function lossText(id, rtp) {
+  const lost = Math.max(0, rtp.packetsLost || 0);
+  const received = rtp.packetsReceived || 0;
+  const pct = (l, r) => (l + r > 0 ? ((l / (l + r)) * 100).toFixed(1) : '0.0');
+  const prev = prevLoss.get(id);
+  prevLoss.set(id, { lost, received });
+  const total = pct(lost, received);
+  if (!prev) return `perda — (total ${total}%)`;
+  return `perda ${pct(Math.max(0, lost - prev.lost), Math.max(0, received - prev.received))}% (total ${total}%)`;
 }
 
 function connectionInfo(report, rtp) {
@@ -1677,11 +1694,9 @@ async function inboundStatsText(entry) {
     report.forEach((s) => {
       if (s.type !== 'inbound-rtp' || s.kind !== 'video') return;
       const mbps = bitrateMbps(s.id + entry.name, s.bytesReceived, s.timestamp);
-      const lost = s.packetsLost || 0;
-      const lossPct = s.packetsReceived ? ((lost / (lost + s.packetsReceived)) * 100).toFixed(1) : '0.0';
       text = [
         `${videoLine(s, mbps)} · ${codecInfo(report, s, s.decoderImplementation, s.powerEfficientDecoder)}`,
-        `${viaSfu ? `via SFU (camada ${entry.sfuPulled?.layer || '?'}) · ` : ''}${connectionInfo(report, s)} · perda ${lossPct}% · travadas ${s.freezeCount ?? 0}`,
+        `${viaSfu ? `via SFU (camada ${entry.sfuPulled?.layer || '?'}) · ` : ''}${connectionInfo(report, s)} · ${lossText(s.id + entry.name, s)} · travadas ${s.freezeCount ?? 0}`,
       ].join('\n');
     });
     return text;
