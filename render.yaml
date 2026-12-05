@@ -8,3 +8,9 @@ services:
     envVars:
       - key: NO_TLS
         value: "1"
+      # TURN da Cloudflare (ver getIceServers em server.js) — preencher no
+      # painel do Render, nunca no repositório.
+      - key: CLOUDFLARE_TURN_KEY_ID
+        sync: false
+      - key: CLOUDFLARE_TURN_API_TOKEN
+        sync: false

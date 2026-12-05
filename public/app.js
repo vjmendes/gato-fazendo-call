@@ -179,6 +179,29 @@ function setConnectionStatus(state) {
     'Conectando...';
 }
 
+// STUN/TURN vêm do servidor (GET /ice-servers), que guarda as credenciais
+// do TURN e as renova — ver getIceServers() em server.js. Se a busca falhar,
+// segue só com STUN.
+let iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
+async function loadIceServers() {
+  try {
+    const res = await fetch('/ice-servers', { cache: 'no-store' });
+    const body = await res.json();
+    if (Array.isArray(body.iceServers) && body.iceServers.length) iceServers = body.iceServers;
+  } catch (err) {
+    console.warn('Não deu pra buscar os servidores ICE, seguindo só com STUN', err);
+  }
+  const hasTurn = iceServers.some((s) => [].concat(s.urls).some((u) => /^turns?:/.test(u)));
+  console.log(hasTurn ? 'TURN disponível' : 'Sem TURN: quem estiver atrás de NAT restritivo pode não conseguir conectar');
+}
+
+// Recarrega os servidores ICE a cada (re)conexão: as credenciais do TURN
+// são temporárias e uma aba pode ficar aberta por muito tempo.
+async function start() {
+  await loadIceServers();
+  connectWebSocket();
+}
+
 function connectWebSocket() {
   setConnectionStatus('connecting');
   ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`);
@@ -196,7 +219,7 @@ function connectWebSocket() {
     viewersByPeer.clear();
     myViewerNames = [];
     renderParticipants();
-    setTimeout(connectWebSocket, 2000);
+    setTimeout(start, 2000);
   });
 
   ws.addEventListener('message', handleMessage);
@@ -384,7 +407,7 @@ async function ensurePeerConnection(peerId, name) {
   // renegociar ao mesmo tempo ("perfect negotiation"): decide isso de forma
   // determinística e igual dos dois lados, comparando os ids.
   const polite = myId > peerId;
-  const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+  const pc = new RTCPeerConnection({ iceServers });
   const entry = {
     pc, polite, name, sharing: false, watching: false, stream: null,
     makingOffer: false, ignoreOffer: false,
@@ -431,15 +454,20 @@ async function ensurePeerConnection(peerId, name) {
 
   // Queda de rede (troca de Wi-Fi, oscilação): tenta reestabelecer o caminho
   // da conexão em vez de deixar a transmissão morta.
+  // Tenta poucas vezes: se nem com restart conecta, é a rede (sem TURN que
+  // alcance os dois lados) e insistir não muda nada.
   pc.addEventListener('iceconnectionstatechange', () => {
-    if (pc.iceConnectionState === 'failed') {
-      console.warn(`ICE falhou com ${entry.name}, reiniciando`);
+    if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') entry.iceRestarts = 0;
+    if (pc.iceConnectionState === 'failed' && (entry.iceRestarts || 0) < 3) {
+      entry.iceRestarts = (entry.iceRestarts || 0) + 1;
+      console.warn(`ICE falhou com ${entry.name}, reiniciando (tentativa ${entry.iceRestarts})`);
       pc.restartIce();
     }
   });
 
   pc.addEventListener('connectionstatechange', () => {
     console.log(`peer ${entry.name} connectionState:`, pc.connectionState);
+    updateConnectionOverlay(peerId);
     if (pc.connectionState === 'closed') {
       entry.sharing = false;
       entry.watching = false;
@@ -817,6 +845,7 @@ function showRemoteTile(peerId, name, stream) {
         <video autoplay playsinline></video>
         <div class="viewers-overlay"></div>
         <div class="stats-overlay"></div>
+        <div class="conn-overlay"></div>
         <button class="icon-btn close-tile" title="Fechar">${ICON_CLOSE}</button>
         <div class="video-overlay">
           <button class="icon-btn mute" title="Ativar/desativar som">${ICON_VOLUME_OFF}</button>
@@ -853,13 +882,46 @@ function showRemoteTile(peerId, name, stream) {
     // pequeno "refresh" na tela de quem assiste toda vez que alguém desmuta.
     video.srcObject = stream;
     startPlayback(tile, video, peerId);
+    // Some o "Aguardando vídeo..." assim que o primeiro quadro chega.
+    video.addEventListener('loadeddata', () => updateConnectionOverlay(peerId));
+    video.addEventListener('resize', () => updateConnectionOverlay(peerId));
+    // Nem sempre a conexão chega a virar "failed" (ex: nenhum caminho de
+    // rede encontrado): depois de um tempo sem conectar, avisa do mesmo jeito.
+    tile.dataset.openedAt = Date.now();
+    setTimeout(() => updateConnectionOverlay(peerId), CONNECT_TIMEOUT_MS + 100);
   }
 
   tile.querySelector('.tile-label').textContent = name;
   const video = tile.querySelector('video');
   if (video.srcObject !== stream) video.srcObject = stream;
   updateViewersOverlay(tile, viewersByPeer.get(peerId));
+  updateConnectionOverlay(peerId);
   updateStageVisibility();
+}
+
+// Mensagem no meio de uma tela remota enquanto o vídeo não aparece — em vez
+// de uma tela preta muda, diz se está conectando, se a conexão falhou
+// (geralmente rede que exige TURN) ou se só falta o primeiro quadro chegar.
+const CONNECT_TIMEOUT_MS = 20_000;
+function updateConnectionOverlay(peerId) {
+  const tile = document.getElementById(tileId(peerId));
+  const entry = peerConnections.get(peerId);
+  if (!tile || !entry) return;
+  const overlay = tile.querySelector('.conn-overlay');
+  const video = tile.querySelector('video');
+  const state = entry.pc.connectionState;
+  const timedOut = (state === 'new' || state === 'connecting') && Date.now() - Number(tile.dataset.openedAt) > CONNECT_TIMEOUT_MS;
+  let text = '';
+  if (state === 'failed' || timedOut) {
+    text = 'Não foi possível conectar com essa pessoa.\nA rede de um dos dois está bloqueando a conexão direta (precisa de servidor TURN).';
+  } else if (state === 'new' || state === 'connecting') {
+    text = 'Conectando...';
+  } else if (state === 'disconnected') {
+    text = 'Conexão instável, reconectando...';
+  } else if (!video.videoWidth) {
+    text = 'Aguardando vídeo...';
+  }
+  overlay.textContent = text;
 }
 
 function startPlayback(tile, video, peerId) {
@@ -1095,4 +1157,4 @@ function escapeHtml(str) {
   return div.innerHTML;
 }
 
-connectWebSocket();
+start();

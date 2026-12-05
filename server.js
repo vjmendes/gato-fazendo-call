@@ -13,6 +13,75 @@ const app = express();
 app.use(express.static(path.join(__dirname, 'public')));
 app.get('/favicon.ico', (req, res) => res.status(204).end());
 
+// --- Servidores ICE (STUN/TURN) ---
+// Só STUN resolve quando o NAT dos dois lados permite conexão direta. Em
+// redes móveis/CGNAT (comuns no Brasil) é preciso um relay TURN — sem ele a
+// conexão nunca fecha e quem assiste vê só a tela preta. As credenciais do
+// TURN ficam aqui no servidor (variáveis de ambiente), nunca no código do
+// cliente. Opções, em ordem de prioridade:
+//   1. Cloudflare TURN (gratuito até 1 TB/mês): CLOUDFLARE_TURN_KEY_ID e
+//      CLOUDFLARE_TURN_API_TOKEN — gera credenciais temporárias.
+//   2. Qualquer TURN (ex: coturn próprio): TURN_URLS (separadas por vírgula),
+//      TURN_USERNAME e TURN_CREDENTIAL.
+//   3. Sem nada configurado: só STUN (funciona pra boa parte, não pra todos).
+const STUN_ONLY = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
+const ICE_TTL_SECONDS = 24 * 60 * 60;
+let cachedIce = null; // { iceServers, expiresAt }
+
+async function fetchCloudflareIceServers() {
+  const res = await fetch(
+    `https://rtc.live.cloudflare.com/v1/turn/keys/${process.env.CLOUDFLARE_TURN_KEY_ID}/credentials/generate-ice-servers`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${process.env.CLOUDFLARE_TURN_API_TOKEN}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ ttl: ICE_TTL_SECONDS }),
+    }
+  );
+  if (!res.ok) throw new Error(`Cloudflare TURN respondeu ${res.status}`);
+  const body = await res.json();
+  const servers = Array.isArray(body.iceServers) ? body.iceServers : [body.iceServers];
+  // Navegadores recusam a porta 53; a própria Cloudflare recomenda filtrar.
+  return servers
+    .map((s) => ({ ...s, urls: [].concat(s.urls).filter((u) => !/:53(\?|$)/.test(u)) }))
+    .filter((s) => s.urls.length);
+}
+
+async function getIceServers() {
+  if (cachedIce && cachedIce.expiresAt > Date.now()) return cachedIce.iceServers;
+
+  let iceServers = STUN_ONLY;
+  let ttlMs = 60 * 60 * 1000;
+  if (process.env.CLOUDFLARE_TURN_KEY_ID && process.env.CLOUDFLARE_TURN_API_TOKEN) {
+    try {
+      iceServers = await fetchCloudflareIceServers();
+      ttlMs = (ICE_TTL_SECONDS / 2) * 1000; // renova bem antes de expirar
+    } catch (err) {
+      console.error('Falha ao gerar credenciais TURN da Cloudflare:', err.message);
+      ttlMs = 60 * 1000; // tenta de novo logo
+    }
+  } else if (process.env.TURN_URLS) {
+    iceServers = [
+      ...STUN_ONLY,
+      {
+        urls: process.env.TURN_URLS.split(',').map((u) => u.trim()).filter(Boolean),
+        username: process.env.TURN_USERNAME,
+        credential: process.env.TURN_CREDENTIAL,
+      },
+    ];
+  }
+
+  cachedIce = { iceServers, expiresAt: Date.now() + ttlMs };
+  return iceServers;
+}
+
+app.get('/ice-servers', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({ iceServers: await getIceServers() });
+});
+
 function shortId(bytes = 4) {
   return crypto.randomBytes(bytes).toString('hex');
 }
