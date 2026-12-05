@@ -1,6 +1,7 @@
 // --- Qualidade da transmissão ---
 // Resolução/fps são um TETO: telas menores que o preset não são ampliadas.
-// O bitrate é o máximo por espectador (cada um tem sua própria conexão).
+// O bitrate é o máximo por espectador no mesh (cada um tem sua própria
+// conexão); no SFU, é o da camada cheia do simulcast (ver simulcastEncodings).
 const QUALITY_PRESETS = {
   '720p30': { label: '720p 30fps', width: 1280, height: 720, fps: 30, bitrate: 2_500_000 },
   '1080p30': { label: '1080p 30fps', width: 1920, height: 1080, fps: 30, bitrate: 4_500_000 },
@@ -198,7 +199,7 @@ async function loadIceServers() {
 // Recarrega os servidores ICE a cada (re)conexão: as credenciais do TURN
 // são temporárias e uma aba pode ficar aberta por muito tempo.
 async function start() {
-  await loadIceServers();
+  await Promise.all([loadIceServers(), loadSfuConfig()]);
   connectWebSocket();
 }
 
@@ -216,6 +217,7 @@ function connectWebSocket() {
     peerConnections.forEach(({ pc }) => pc.close());
     peerConnections.forEach((_, peerId) => removeTile(peerId));
     peerConnections.clear();
+    resetSfuSub(false);
     viewersByPeer.clear();
     myViewerNames = [];
     renderParticipants();
@@ -233,6 +235,7 @@ async function handleMessage(event) {
     for (const p of msg.peers) {
       const entry = await ensurePeerConnection(p.id, p.name);
       entry.sharing = !!p.sharing;
+      entry.sfu = p.sfu || null;
     }
     renderParticipants();
   }
@@ -246,17 +249,21 @@ async function handleMessage(event) {
   if (msg.type === 'peer-sharing') {
     const entry = peerConnections.get(msg.id);
     if (entry) {
+      const wasSharing = entry.sharing;
       entry.sharing = msg.sharing;
-      if (msg.sharing) playShareAlertSound();
+      if (msg.sharing && !wasSharing) playShareAlertSound();
       if (!msg.sharing) {
         // entry.stream continua: se a pessoa voltar a compartilhar, as trilhas
         // novas chegam nesse mesmo stream (ver o evento 'track').
         entry.watching = false;
+        entry.sfu = null;
+        sfuUnwatch(entry);
         removeTile(msg.id);
-      } else if (entry.watching) {
+      } else {
         // Já estava marcado como "assistindo" de antes (ex: a pessoa parou e
-        // religou o compartilhamento) — repete o pedido pra retomar sozinho.
-        sendWS({ type: 'signal', target: msg.id, data: { watchControl: { watching: true } } });
+        // religou o compartilhamento, ou trocou de janela e as trilhas no SFU
+        // mudaram) — retoma sozinho, pelo SFU ou pelo mesh.
+        onPeerSfuAnnouncement(msg.id, entry, msg.sfu);
       }
       renderParticipants();
     }
@@ -274,7 +281,10 @@ async function handleMessage(event) {
 
   if (msg.type === 'peer-left') {
     const entry = peerConnections.get(msg.id);
-    if (entry) entry.pc.close();
+    if (entry) {
+      entry.pc.close();
+      sfuUnwatch(entry);
+    }
     peerConnections.delete(msg.id);
     viewersByPeer.delete(msg.id);
     removeTile(msg.id);
@@ -372,12 +382,12 @@ function applySenderParams(entry) {
 
 // Coloca o codec preferido (ver codecDetection) no topo da negociação. Só
 // aplica se o navegador suportar; nunca quebra o compartilhamento.
-function preferVideoCodec(transceiver) {
+function preferVideoCodec(transceiver, codec = preferredVideoCodec) {
   try {
     if (!transceiver?.setCodecPreferences) return;
     const caps = RTCRtpReceiver.getCapabilities('video');
     if (!caps) return;
-    const isPreferred = (c) => c.mimeType.toLowerCase() === preferredVideoCodec.toLowerCase();
+    const isPreferred = (c) => c.mimeType.toLowerCase() === codec.toLowerCase();
     const preferred = caps.codecs.filter(isPreferred);
     if (!preferred.length) return;
     transceiver.setCodecPreferences([...preferred, ...caps.codecs.filter((c) => !isPreferred(c))]);
@@ -411,7 +421,8 @@ function syncSenderTrack(entry, kind, desiredTrack) {
 }
 
 function syncTracksForPeer(entry) {
-  const wantVideo = !!localStream && entry.remoteWatching;
+  // Publicando no SFU: ninguém recebe nada direto de nós.
+  const wantVideo = !!localStream && entry.remoteWatching && !sfuPub;
   const wantAudio = wantVideo && !entry.remoteMuted;
   syncSenderTrack(entry, 'video', wantVideo ? localStream.getVideoTracks()[0] : null);
   syncSenderTrack(entry, 'audio', wantAudio ? localStream.getAudioTracks()[0] || null : null);
@@ -491,7 +502,7 @@ async function ensurePeerConnection(peerId, name) {
   // inclusive entre um compartilhamento e outro da mesma pessoa.
   pc.addEventListener('track', (e) => {
     entry.stream = e.streams[0] || entry.stream || new MediaStream([e.track]);
-    if (entry.watching) showRemoteTile(peerId, entry.name, entry.stream);
+    if (entry.watching && !entry.sfu) showRemoteTile(peerId, entry.name, entry.stream);
   });
 
   // Queda de rede (troca de Wi-Fi, oscilação): tenta reestabelecer o caminho
@@ -565,6 +576,436 @@ async function ensurePeerConnection(peerId, name) {
   return entry;
 }
 
+// --- SFU (Cloudflare Realtime) ---
+// No mesh, quem compartilha codifica e envia a tela uma vez POR espectador.
+// Com o SFU ligado no servidor (GET /sfu-config), envia uma vez só, em
+// simulcast (3 resoluções: f = cheia, h = metade, q = um quarto), pra uma
+// sessão no SFU da Cloudflare; cada espectador puxa de lá a camada que quer
+// (miniatura = q) por uma única conexão própria com o SFU, que serve pra
+// todas as telas que ele estiver assistindo. As chamadas à API passam pelo
+// nosso servidor (/sfu/...), que guarda o token.
+// O sinal pelo WebSocket continua o mesmo: "Assistir" ainda avisa quem
+// compartilha (watchControl), só pra alimentar a lista de quem está vendo.
+// Se o SFU estiver desligado, ou a publicação falhar, tudo segue no mesh.
+let sfuEnabled = false;
+async function loadSfuConfig() {
+  try {
+    const res = await fetch('/sfu-config', { cache: 'no-store' });
+    sfuEnabled = !!(await res.json()).enabled;
+  } catch {
+    sfuEnabled = false;
+  }
+  console.log(sfuEnabled ? 'SFU ligado: compartilhamentos vão pelo SFU da Cloudflare' : 'SFU desligado: compartilhamentos em mesh');
+}
+
+const SFU_SIMULCAST = { priorityOrdering: 'asciibetical', ridNotAvailable: 'asciibetical' };
+const SFU_ICE_GATHER_TIMEOUT_MS = 3000;
+
+async function sfuApi(method, path, body) {
+  const res = await fetch(`/sfu${path}`, {
+    method,
+    headers: { 'Content-Type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.errorCode) {
+    throw new Error(`SFU ${method} ${path}: ${json.errorCode || res.status} ${json.errorDescription || ''}`.trim());
+  }
+  return json;
+}
+
+// Uma operação por vez em cada sessão (a API recusa mudanças simultâneas).
+function serialQueue() {
+  let tail = Promise.resolve();
+  return (task) => {
+    const run = tail.then(task);
+    tail = run.catch(() => {});
+    return run;
+  };
+}
+
+// O SFU não usa trickle ICE: o SDP enviado já precisa levar os candidatos.
+function waitIceGathering(pc) {
+  if (pc.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      pc.removeEventListener('icegatheringstatechange', check);
+      clearTimeout(timer);
+      resolve();
+    };
+    const check = () => { if (pc.iceGatheringState === 'complete') done(); };
+    const timer = setTimeout(done, SFU_ICE_GATHER_TIMEOUT_MS);
+    pc.addEventListener('icegatheringstatechange', check);
+  });
+}
+
+function sfuTrackName(kind) {
+  return `${kind}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+// --- Publicação (quem compartilha) ---
+let sfuPub = null; // { pc, sessionId, queue, video: { transceiver, trackName }, audio }
+
+// Camadas do simulcast. A cheia segue o preset; as outras são versões leves
+// pra quem tem pouca banda (h) e pra miniaturas (q).
+function simulcastEncodings(preset = currentPreset()) {
+  return [
+    { rid: 'f', scaleResolutionDownBy: 1, maxBitrate: preset.bitrate, maxFramerate: preset.fps },
+    { rid: 'h', scaleResolutionDownBy: 2, maxBitrate: Math.round(preset.bitrate * 0.3), maxFramerate: Math.min(30, preset.fps) },
+    { rid: 'q', scaleResolutionDownBy: 4, maxBitrate: 300_000, maxFramerate: 15 },
+  ];
+}
+
+function sfuAnnouncement() {
+  if (!sfuPub?.video) return null;
+  const tracks = { video: sfuPub.video.trackName };
+  if (sfuPub.audio) tracks.audio = sfuPub.audio.trackName;
+  return { sessionId: sfuPub.sessionId, tracks };
+}
+
+function announceSharing() {
+  sendWS({ type: 'sharing', sharing: true, sfu: sfuAnnouncement() });
+}
+
+async function sfuStartPublishing(stream) {
+  const pc = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle' });
+  let pub;
+  try {
+    const { sessionId } = await sfuApi('POST', '/sessions/new');
+    pub = { pc, sessionId, queue: serialQueue(), video: null, audio: null };
+    await sfuSyncPublishedTracks(pub, stream);
+  } catch (err) {
+    pc.close();
+    throw err;
+  }
+  pc.addEventListener('connectionstatechange', () => {
+    console.log('SFU (envio) connectionState:', pc.connectionState);
+    // Perdeu a conexão com o SFU no meio da transmissão: volta pro mesh pra
+    // quem estiver assistindo não ficar com a tela congelada.
+    if (pc.connectionState === 'failed' && sfuPub === pub) {
+      console.warn('Conexão com o SFU falhou; voltando pro mesh');
+      sfuStopPublishing();
+      if (sharing) {
+        peerConnections.forEach((entry) => syncTracksForPeer(entry));
+        announceSharing();
+      }
+    }
+  });
+  return pub;
+}
+
+// Deixa as trilhas publicadas iguais às do stream atual: troca no lugar
+// (replaceTrack) o que já existe, publica o que é novo e fecha o que sumiu
+// (ex: a nova janela não tem áudio).
+function sfuSyncPublishedTracks(pub, stream) {
+  return pub.queue(async () => {
+    const { pc } = pub;
+    const added = [];
+    const removed = [];
+    for (const kind of ['video', 'audio']) {
+      const track = stream?.getTracks().find((t) => t.kind === kind) || null;
+      const current = pub[kind];
+      if (current && track) {
+        if (current.transceiver.sender.track !== track) await current.transceiver.sender.replaceTrack(track);
+      } else if (current && !track) {
+        removed.push(current);
+        pub[kind] = null;
+      } else if (!current && track) {
+        const transceiver = pc.addTransceiver(track, {
+          direction: 'sendonly',
+          streams: [SEND_STREAM],
+          ...(kind === 'video' ? { sendEncodings: simulcastEncodings() } : {}),
+        });
+        // Simulcast no SFU: VP8 é o caminho garantido (é o da documentação).
+        if (kind === 'video') preferVideoCodec(transceiver, 'video/VP8');
+        pub[kind] = { transceiver, trackName: sfuTrackName(kind) };
+        added.push(pub[kind]);
+      }
+    }
+
+    if (removed.length) {
+      removed.forEach((t) => t.transceiver.stop());
+      await pc.setLocalDescription(await pc.createOffer());
+      const res = await sfuApi('PUT', `/sessions/${pub.sessionId}/tracks/close`, {
+        tracks: removed.map((t) => ({ mid: t.transceiver.mid })),
+        sessionDescription: { type: 'offer', sdp: pc.localDescription.sdp },
+        force: false,
+      });
+      if (res.sessionDescription) await pc.setRemoteDescription(withOpusStereo(res.sessionDescription));
+    }
+
+    if (added.length) {
+      await pc.setLocalDescription(await pc.createOffer());
+      await waitIceGathering(pc);
+      const res = await sfuApi('POST', `/sessions/${pub.sessionId}/tracks/new`, {
+        sessionDescription: { type: 'offer', sdp: pc.localDescription.sdp },
+        tracks: added.map((t) => ({ location: 'local', mid: t.transceiver.mid, trackName: t.trackName })),
+      });
+      const failed = (res.tracks || []).find((t) => t.errorCode);
+      if (failed) throw new Error(`SFU recusou a trilha ${failed.trackName}: ${failed.errorCode} ${failed.errorDescription || ''}`);
+      // stereo=1 no SDP do SFU faz o nosso encoder Opus mandar estéreo.
+      await pc.setRemoteDescription(withOpusStereo(res.sessionDescription));
+    }
+
+    if (pub.video) await sfuApplyPublisherParams(pub);
+  });
+}
+
+async function sfuApplyPublisherParams(pub = sfuPub) {
+  const sender = pub?.video?.transceiver.sender;
+  if (!sender) return;
+  const params = sender.getParameters();
+  if (!params.encodings?.length) return;
+  const wanted = simulcastEncodings();
+  params.encodings.forEach((enc) => {
+    const w = wanted.find((e) => e.rid === enc.rid);
+    if (w) Object.assign(enc, { scaleResolutionDownBy: w.scaleResolutionDownBy, maxBitrate: w.maxBitrate, maxFramerate: w.maxFramerate });
+  });
+  params.degradationPreference = currentMode().degradation;
+  try {
+    await sender.setParameters(params);
+  } catch (err) {
+    console.warn('setParameters (SFU) falhou', err);
+  }
+}
+
+function sfuStopPublishing() {
+  const pub = sfuPub;
+  sfuPub = null;
+  if (!pub) return;
+  // Fecha as trilhas no SFU na hora (sem renegociar — a conexão vai fechar
+  // mesmo); quem assiste também é avisado pelo WebSocket.
+  const mids = [pub.video, pub.audio].filter(Boolean).map((t) => ({ mid: t.transceiver.mid }));
+  if (mids.length) sfuApi('PUT', `/sessions/${pub.sessionId}/tracks/close`, { tracks: mids, force: true }).catch(() => {});
+  pub.pc.close();
+}
+
+// --- Recepção (quem assiste) ---
+// Uma sessão/conexão com o SFU por aba, compartilhada por todas as telas
+// assistidas. entry.sfu = o que quem compartilha anunciou; entry.sfuPulled =
+// o que já puxamos dele ({ video: { mid, trackName, sessionId }, audio }).
+let sfuSub = null; // { pc, sessionId, midToPeer: Map(mid -> { peerId, kind }) }
+const sfuSubQueue = serialQueue();
+let sfuSubResets = 0;
+
+async function ensureSfuSub() {
+  if (sfuSub) return sfuSub;
+  const { sessionId } = await sfuApi('POST', '/sessions/new');
+  const pc = new RTCPeerConnection({ iceServers, bundlePolicy: 'max-bundle' });
+  const sub = { pc, sessionId, midToPeer: new Map() };
+  sfuSub = sub;
+
+  pc.addEventListener('track', (e) => {
+    const target = sub.midToPeer.get(e.transceiver.mid);
+    const entry = target && peerConnections.get(target.peerId);
+    if (!entry) return;
+    if (!entry.sfuStream) entry.sfuStream = new MediaStream();
+    entry.sfuStream.getTracks().filter((t) => t.kind === e.track.kind).forEach((t) => entry.sfuStream.removeTrack(t));
+    entry.sfuStream.addTrack(e.track);
+    if (entry.watching) showRemoteTile(target.peerId, entry.name, entry.sfuStream);
+  });
+
+  pc.addEventListener('connectionstatechange', () => {
+    console.log('SFU (recepção) connectionState:', pc.connectionState);
+    if (pc.connectionState === 'connected') sfuSubResets = 0;
+    peerConnections.forEach((entry, peerId) => { if (entry.sfu) updateConnectionOverlay(peerId); });
+    if (pc.connectionState === 'failed' && sfuSub === sub) resetSfuSub(true);
+  });
+  return sub;
+}
+
+// Descarta a sessão de recepção (falhou, ou o WebSocket caiu) e, se pedido,
+// puxa de novo tudo o que estava sendo assistido, numa sessão nova.
+function resetSfuSub(repull) {
+  if (sfuSub) sfuSub.pc.close();
+  sfuSub = null;
+  peerConnections.forEach((entry) => { entry.sfuPulled = null; });
+  if (!repull || sfuSubResets >= 3) return;
+  sfuSubResets++;
+  setTimeout(() => {
+    peerConnections.forEach((entry, peerId) => { if (entry.watching && entry.sfu) sfuWatch(peerId); });
+  }, 2000);
+}
+
+// Responde a uma oferta do SFU (ao puxar trilhas ou trocar de camada).
+async function sfuAnswer(sub, offer) {
+  await sub.pc.setRemoteDescription(withOpusStereo(offer));
+  await sub.pc.setLocalDescription(withOpusStereo(await sub.pc.createAnswer()));
+  await waitIceGathering(sub.pc);
+  await sfuApi('PUT', `/sessions/${sub.sessionId}/renegotiate`, {
+    sessionDescription: { type: 'answer', sdp: sub.pc.localDescription.sdp },
+  });
+}
+
+async function sfuCloseMids(sub, mids) {
+  if (!mids.length) return;
+  const { pc } = sub;
+  // Fechando tudo o que ainda estava aberto: uma oferta sem nenhuma m-line
+  // ativa é recusada pelo navegador (max-bundle sem grupo BUNDLE). Nesse caso
+  // descarta a sessão inteira; o próximo "Assistir" abre outra.
+  const stillOpen = pc.getTransceivers().filter((t) => t.direction !== 'stopped' && t.currentDirection !== 'stopped' && !mids.includes(t.mid));
+  if (!stillOpen.length) {
+    sfuApi('PUT', `/sessions/${sub.sessionId}/tracks/close`, { tracks: mids.map((mid) => ({ mid })), force: true }).catch(() => {});
+    if (sfuSub === sub) sfuSub = null;
+    pc.close();
+    return;
+  }
+  pc.getTransceivers().filter((t) => mids.includes(t.mid)).forEach((t) => t.stop());
+  await pc.setLocalDescription(await pc.createOffer());
+  const res = await sfuApi('PUT', `/sessions/${sub.sessionId}/tracks/close`, {
+    tracks: mids.map((mid) => ({ mid })),
+    sessionDescription: { type: 'offer', sdp: pc.localDescription.sdp },
+    force: false,
+  });
+  // Mesmo se alguma trilha já não existia mais (quem compartilha saiu), a
+  // resposta traz a answer que fecha a negociação.
+  if (res.sessionDescription) await pc.setRemoteDescription(res.sessionDescription);
+  mids.forEach((mid) => sub.midToPeer.delete(mid));
+}
+
+function sfuLayerFor(entry) {
+  return entry.sentSmall ? 'q' : 'f';
+}
+
+// Puxa (ou atualiza, se as trilhas anunciadas mudaram) a transmissão desse
+// peer. Chamado ao clicar em Assistir e quando ele reanuncia as trilhas.
+function sfuWatch(peerId) {
+  return sfuSubQueue(async () => {
+    const entry = peerConnections.get(peerId);
+    if (!entry || !entry.watching || !entry.sfu) return;
+    const sub = await ensureSfuSub();
+    const pulled = entry.sfuPulled || (entry.sfuPulled = {});
+
+    const stale = [];
+    const wanted = [];
+    for (const kind of ['video', 'audio']) {
+      const trackName = entry.sfu.tracks[kind];
+      const cur = pulled[kind];
+      const same = cur && cur.trackName === trackName && cur.sessionId === entry.sfu.sessionId;
+      if (cur && !same) {
+        stale.push(cur.mid);
+        pulled[kind] = null;
+        entry.sfuStream?.getTracks().filter((t) => t.kind === kind).forEach((t) => entry.sfuStream.removeTrack(t));
+      }
+      if (trackName && !same) wanted.push({ kind, trackName });
+    }
+    await sfuCloseMids(sub, stale);
+    if (!wanted.length) return;
+
+    const layer = sfuLayerFor(entry);
+    const res = await sfuApi('POST', `/sessions/${sub.sessionId}/tracks/new`, {
+      tracks: wanted.map((w) => ({
+        location: 'remote',
+        sessionId: entry.sfu.sessionId,
+        trackName: w.trackName,
+        ...(w.kind === 'video' ? { simulcast: { preferredRid: layer, ...SFU_SIMULCAST } } : {}),
+      })),
+    });
+    for (const w of wanted) {
+      const t = (res.tracks || []).find((x) => x.trackName === w.trackName);
+      if (!t || t.errorCode || !t.mid) {
+        console.warn(`SFU não entregou a trilha ${w.trackName} de ${entry.name}`, t);
+        continue;
+      }
+      pulled[w.kind] = { mid: t.mid, trackName: w.trackName, sessionId: entry.sfu.sessionId };
+      if (w.kind === 'video') pulled.layer = layer;
+      sub.midToPeer.set(t.mid, { peerId, kind: w.kind });
+    }
+    if (res.requiresImmediateRenegotiation) await sfuAnswer(sub, res.sessionDescription);
+    // Mudou de miniatura/tela cheia enquanto a trilha era puxada?
+    if (pulled.video && pulled.layer !== sfuLayerFor(entry)) await sfuSetLayerNow(sub, entry);
+  }).catch((err) => {
+    console.error('Falha ao assistir pelo SFU', err);
+    resetSfuSub(true);
+  });
+}
+
+function sfuUnwatch(entry) {
+  const pulled = entry.sfuPulled;
+  entry.sfuPulled = null;
+  entry.sfuStream = null;
+  if (!pulled) return;
+  const mids = [pulled.video, pulled.audio].filter(Boolean).map((p) => p.mid);
+  sfuSubQueue(async () => {
+    if (!sfuSub) return;
+    await sfuCloseMids(sfuSub, mids.filter((mid) => sfuSub.midToPeer.has(mid)));
+  }).catch((err) => {
+    console.warn('Falha ao parar de assistir pelo SFU', err);
+    resetSfuSub(true);
+  });
+}
+
+async function sfuSetLayerNow(sub, entry) {
+  const video = entry.sfuPulled?.video;
+  if (!video) return;
+  const layer = sfuLayerFor(entry);
+  const res = await sfuApi('PUT', `/sessions/${sub.sessionId}/tracks/update`, {
+    tracks: [{
+      location: 'remote',
+      sessionId: video.sessionId,
+      trackName: video.trackName,
+      mid: video.mid,
+      simulcast: { preferredRid: layer, ...SFU_SIMULCAST },
+    }],
+  });
+  entry.sfuPulled.layer = layer;
+  if (res.requiresImmediateRenegotiation) await sfuAnswer(sub, res.sessionDescription);
+}
+
+// Miniatura <-> tamanho normal: pede outra camada do simulcast ao SFU (quem
+// compartilha nem fica sabendo; continua enviando as 3 camadas).
+function sfuSetLayer(entry) {
+  sfuSubQueue(async () => {
+    if (!sfuSub || !entry.sfuPulled?.video || entry.sfuPulled.layer === sfuLayerFor(entry)) return;
+    await sfuSetLayerNow(sfuSub, entry);
+  }).catch((err) => console.warn('Falha ao trocar a camada do simulcast', err));
+}
+
+// Liga/desliga o "Assistir" de um peer, por SFU ou mesh conforme o que ele
+// anunciou. O watchControl vai sempre: no mesh é o pedido de envio; no SFU
+// só alimenta a lista "quem está vendo" de quem compartilha.
+function setWatching(peerId, watching) {
+  const entry = peerConnections.get(peerId);
+  if (!entry) return;
+  entry.watching = watching;
+  sendWS({ type: 'signal', target: peerId, data: { watchControl: { watching } } });
+  if (watching) {
+    if (entry.sfu) {
+      entry.sfuStream = new MediaStream();
+      showRemoteTile(peerId, entry.name, entry.sfuStream);
+      sfuWatch(peerId);
+    } else if (entry.stream) {
+      showRemoteTile(peerId, entry.name, entry.stream);
+    }
+  } else {
+    sfuUnwatch(entry);
+    removeTile(peerId);
+  }
+}
+
+// Quem compartilha (re)anunciou a transmissão. Se estávamos assistindo,
+// segue assistindo pelo caminho novo (SFU com outras trilhas, ou mesh).
+function onPeerSfuAnnouncement(peerId, entry, sfu) {
+  const wasSfu = !!entry.sfu;
+  entry.sfu = sfu || null;
+  if (!entry.watching) return;
+  if (entry.sfu) {
+    if (!wasSfu) {
+      entry.sfuStream = new MediaStream();
+      showRemoteTile(peerId, entry.name, entry.sfuStream);
+    }
+    sfuWatch(peerId);
+  } else {
+    if (wasSfu) {
+      sfuUnwatch(entry);
+      removeTile(peerId);
+    }
+    // mesh: repete o pedido pra quem compartilha mandar o vídeo direto
+    sendWS({ type: 'signal', target: peerId, data: { watchControl: { watching: true } } });
+    if (entry.stream) showRemoteTile(peerId, entry.name, entry.stream);
+  }
+}
+
 // --- Compartilhar tela ---
 
 shareBtn.addEventListener('click', () => {
@@ -580,6 +1021,7 @@ switchShareBtn.addEventListener('click', () => {
 });
 
 let usingIsolatedAppAudio = false;
+let shareGeneration = 0; // muda a cada início/fim de compartilhamento
 
 async function startSharing() {
   const stream = await pickShareStream();
@@ -587,14 +1029,33 @@ async function startSharing() {
 
   localStream = stream;
   sharing = true;
+  const gen = ++shareGeneration;
   myViewerNames = [];
   shareBtn.textContent = 'Parar de compartilhar';
   switchShareBtn.hidden = false;
   showLocalTile(localStream);
   localStream.getVideoTracks()[0].addEventListener('ended', stopSharing);
 
+  // Com o SFU: publica uma vez só lá antes de anunciar (o anúncio leva a
+  // sessão e as trilhas). Se falhar, segue no mesh.
+  if (sfuEnabled) {
+    try {
+      const pub = await sfuStartPublishing(stream);
+      sfuPub = pub;
+      if (gen !== shareGeneration) { // parou de compartilhar enquanto publicava
+        sfuStopPublishing();
+        return;
+      }
+      // trocou de fonte enquanto publicava
+      if (localStream !== stream) await sfuSyncPublishedTracks(pub, localStream);
+    } catch (err) {
+      console.error('Falha ao publicar no SFU; seguindo em mesh', err);
+      sfuStopPublishing();
+    }
+  }
+
   peerConnections.forEach((entry) => syncTracksForPeer(entry));
-  sendWS({ type: 'sharing', sharing: true });
+  announceSharing();
 }
 
 // Troca a fonte sem parar de compartilhar: pega um novo stream, substitui as
@@ -614,6 +1075,18 @@ async function switchSharing() {
   // Pra quem já está assistindo, isso troca a trilha no lugar (replaceTrack,
   // sem renegociação nem corte de sinal); quem não está assistindo continua
   // sem receber nada, como antes.
+  if (sfuPub) {
+    // No SFU: troca as trilhas no lugar; se apareceu/sumiu o áudio, as
+    // trilhas publicadas mudam e quem assiste precisa saber.
+    const before = JSON.stringify(sfuAnnouncement());
+    try {
+      await sfuSyncPublishedTracks(sfuPub, newStream);
+    } catch (err) {
+      console.error('Falha ao trocar as trilhas no SFU; voltando pro mesh', err);
+      sfuStopPublishing();
+    }
+    if (JSON.stringify(sfuAnnouncement()) !== before) announceSharing();
+  }
   peerConnections.forEach((entry) => syncTracksForPeer(entry));
 
   oldStream.getTracks().forEach((t) => t.stop());
@@ -657,6 +1130,7 @@ async function applyQualityToCurrentShare() {
     }
   }
   peerConnections.forEach((entry) => applySenderParams(entry));
+  if (sfuPub) sfuPub.queue(() => sfuApplyPublisherParams()).catch(() => {});
 }
 
 const qualityPresetSelect = document.getElementById('quality-preset');
@@ -765,6 +1239,8 @@ function stopSharing() {
   removeLocalTile();
   stopIsolatedAppAudio();
 
+  shareGeneration++;
+  sfuStopPublishing();
   const tracksToRemove = localStream.getTracks();
   localStream = null; // antes do sync: assim syncTracksForPeer sabe que não há mais nada a enviar
   peerConnections.forEach((entry) => syncTracksForPeer(entry));
@@ -821,7 +1297,10 @@ function sendViewHints(mainTile) {
     const small = !!(mainTile && tile && tile !== mainTile);
     if (entry.sentSmall === small) return;
     entry.sentSmall = small;
-    sendWS({ type: 'signal', target: peerId, data: { viewControl: { small } } });
+    // SFU: a gente mesmo pede a camada leve do simulcast; mesh: pede pra
+    // quem compartilha reduzir o envio pra gente.
+    if (entry.sfu) sfuSetLayer(entry);
+    else sendWS({ type: 'signal', target: peerId, data: { viewControl: { small } } });
   });
 }
 
@@ -910,10 +1389,7 @@ function showRemoteTile(peerId, name, stream) {
     video.addEventListener('click', () => toggleSpotlight(tile.id));
 
     tile.querySelector('.close-tile').onclick = () => {
-      const entry = peerConnections.get(peerId);
-      if (entry) entry.watching = false;
-      sendWS({ type: 'signal', target: peerId, data: { watchControl: { watching: false } } });
-      removeTile(peerId);
+      setWatching(peerId, false);
       renderParticipants();
     };
 
@@ -951,11 +1427,14 @@ function updateConnectionOverlay(peerId) {
   if (!tile || !entry) return;
   const overlay = tile.querySelector('.conn-overlay');
   const video = tile.querySelector('video');
-  const state = entry.pc.connectionState;
+  // Assistindo pelo SFU, o que importa é a nossa conexão com o SFU.
+  const state = entry.sfu ? (sfuSub?.pc.connectionState || 'new') : entry.pc.connectionState;
   const timedOut = (state === 'new' || state === 'connecting') && Date.now() - Number(tile.dataset.openedAt) > CONNECT_TIMEOUT_MS;
   let text = '';
   if (state === 'failed' || timedOut) {
-    text = 'Não foi possível conectar com essa pessoa.\nA rede de um dos dois está bloqueando a conexão direta (precisa de servidor TURN).';
+    text = entry.sfu
+      ? 'Não foi possível conectar ao servidor de mídia (SFU).\nSua rede pode estar bloqueando a conexão.'
+      : 'Não foi possível conectar com essa pessoa.\nA rede de um dos dois está bloqueando a conexão direta (precisa de servidor TURN).';
   } else if (state === 'new' || state === 'connecting') {
     text = 'Conectando...';
   } else if (state === 'disconnected') {
@@ -1061,17 +1540,8 @@ function renderParticipants() {
 
   participantsListEl.querySelectorAll('.watch-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      const entry = peerConnections.get(btn.dataset.peer);
-      if (!entry) return;
-      if (btn.dataset.action === 'watch') {
-        entry.watching = true;
-        sendWS({ type: 'signal', target: btn.dataset.peer, data: { watchControl: { watching: true } } });
-        if (entry.stream) showRemoteTile(btn.dataset.peer, entry.name, entry.stream);
-      } else {
-        entry.watching = false;
-        sendWS({ type: 'signal', target: btn.dataset.peer, data: { watchControl: { watching: false } } });
-        removeTile(btn.dataset.peer);
-      }
+      if (!peerConnections.has(btn.dataset.peer)) return;
+      setWatching(btn.dataset.peer, btn.dataset.action === 'watch');
       renderParticipants();
     });
   });
@@ -1137,7 +1607,39 @@ function videoLine(rtp, mbps) {
 
 const LIMITATION_LABELS = { none: 'nenhum', cpu: 'CPU', bandwidth: 'banda', other: 'outro' };
 
+// Publicando no SFU: um único envio (com as camadas do simulcast), não
+// importa quantos assistam.
+async function sfuOutboundStatsText() {
+  const sender = sfuPub.video?.transceiver.sender;
+  const viewers = Array.from(peerConnections.values()).filter((e) => e.remoteWatching).length;
+  const lines = [`Envio único pro SFU · ${viewers} assistindo`];
+  if (!sender) return lines[0];
+  try {
+    const report = await sender.getStats();
+    const layers = [];
+    let first = null;
+    report.forEach((s) => {
+      if (s.type === 'outbound-rtp' && s.kind === 'video') layers.push(s);
+    });
+    layers.sort((a, b) => String(a.rid).localeCompare(String(b.rid)));
+    for (const s of layers) {
+      first = first || s;
+      const mbps = bitrateMbps(s.id, s.bytesSent, s.timestamp);
+      const off = s.active === false ? ' (pausada)' : '';
+      lines.push(`  [${s.rid ?? '-'}] ${videoLine(s, mbps)}${off}`);
+    }
+    if (first) {
+      const limit = LIMITATION_LABELS[first.qualityLimitationReason] || first.qualityLimitationReason || '?';
+      lines.push(`  ${codecInfo(report, first, first.encoderImplementation, first.powerEfficientEncoder)} · ${connectionInfo(report, first)} · gargalo: ${limit}`);
+    }
+  } catch {
+    // conexão fechando — ignora
+  }
+  return lines.join('\n');
+}
+
 async function outboundStatsText() {
+  if (sfuPub) return sfuOutboundStatsText();
   const lines = [];
   for (const entry of peerConnections.values()) {
     if (!entry.remoteWatching || !entry.videoSender?.track) continue;
@@ -1165,8 +1667,9 @@ async function outboundStatsText() {
 }
 
 async function inboundStatsText(entry) {
-  const track = entry.stream?.getVideoTracks()[0];
-  const receiver = track && entry.pc.getReceivers().find((r) => r.track === track);
+  const viaSfu = !!(entry.sfu && sfuSub);
+  const track = (viaSfu ? entry.sfuStream : entry.stream)?.getVideoTracks()[0];
+  const receiver = track && (viaSfu ? sfuSub.pc : entry.pc).getReceivers().find((r) => r.track === track);
   if (!receiver) return '';
   try {
     const report = await receiver.getStats();
@@ -1178,7 +1681,7 @@ async function inboundStatsText(entry) {
       const lossPct = s.packetsReceived ? ((lost / (lost + s.packetsReceived)) * 100).toFixed(1) : '0.0';
       text = [
         `${videoLine(s, mbps)} · ${codecInfo(report, s, s.decoderImplementation, s.powerEfficientDecoder)}`,
-        `${connectionInfo(report, s)} · perda ${lossPct}% · travadas ${s.freezeCount ?? 0}`,
+        `${viaSfu ? `via SFU (camada ${entry.sfuPulled?.layer || '?'}) · ` : ''}${connectionInfo(report, s)} · perda ${lossPct}% · travadas ${s.freezeCount ?? 0}`,
       ].join('\n');
     });
     return text;

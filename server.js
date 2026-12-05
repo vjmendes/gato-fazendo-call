@@ -82,6 +82,69 @@ app.get('/ice-servers', async (req, res) => {
   res.json({ iceServers: await getIceServers() });
 });
 
+// --- Cloudflare Realtime SFU ---
+// Sem SFU (mesh), quem compartilha codifica e envia a tela uma vez POR
+// espectador. Com o SFU, envia uma vez só (com simulcast: 3 resoluções) pro
+// servidor de mídia da Cloudflare, que repassa a cada espectador a camada que
+// ele pedir. O token da aplicação fica aqui; o cliente só fala com estes
+// endpoints, que repassam as chamadas pra API da Cloudflare. Sem as env vars,
+// /sfu-config diz que está desligado e o cliente segue no mesh de sempre.
+//   CLOUDFLARE_REALTIME_APP_ID e CLOUDFLARE_REALTIME_APP_TOKEN (Realtime → SFU)
+// CLOUDFLARE_REALTIME_API_BASE só existe pra testes locais (SFU falso).
+const SFU_APP_ID = process.env.CLOUDFLARE_REALTIME_APP_ID;
+const SFU_TOKEN = process.env.CLOUDFLARE_REALTIME_APP_TOKEN;
+const SFU_API_BASE = process.env.CLOUDFLARE_REALTIME_API_BASE || 'https://rtc.live.cloudflare.com/v1';
+const sfuEnabled = () => !!(SFU_APP_ID && SFU_TOKEN);
+
+app.get('/sfu-config', (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json({ enabled: sfuEnabled() });
+});
+
+async function sfuProxy(req, res, method, apiPath) {
+  if (!sfuEnabled()) return res.status(404).json({ errorCode: 'sfu_disabled' });
+  try {
+    const cfRes = await fetch(`${SFU_API_BASE}/apps/${encodeURIComponent(SFU_APP_ID)}${apiPath}`, {
+      method,
+      headers: { Authorization: `Bearer ${SFU_TOKEN}`, 'Content-Type': 'application/json' },
+      body: method === 'GET' ? undefined : JSON.stringify(req.body || {}),
+    });
+    const text = await cfRes.text();
+    res.status(cfRes.status).type('application/json').send(text || '{}');
+  } catch (err) {
+    console.error('Falha ao falar com o SFU da Cloudflare:', err.message);
+    res.status(502).json({ errorCode: 'sfu_unreachable', errorDescription: err.message });
+  }
+}
+
+const sfuRouter = express.Router();
+sfuRouter.use(express.json({ limit: '512kb' }));
+// Ids de sessão da Cloudflare são hex; recusa qualquer outra coisa antes de
+// montar a URL.
+sfuRouter.param('sessionId', (req, res, next, id) => {
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) return res.status(400).json({ errorCode: 'bad_session_id' });
+  next();
+});
+sfuRouter.post('/sessions/new', (req, res) => sfuProxy(req, res, 'POST', '/sessions/new'));
+sfuRouter.post('/sessions/:sessionId/tracks/new', (req, res) => sfuProxy(req, res, 'POST', `/sessions/${req.params.sessionId}/tracks/new`));
+sfuRouter.put('/sessions/:sessionId/tracks/update', (req, res) => sfuProxy(req, res, 'PUT', `/sessions/${req.params.sessionId}/tracks/update`));
+sfuRouter.put('/sessions/:sessionId/tracks/close', (req, res) => sfuProxy(req, res, 'PUT', `/sessions/${req.params.sessionId}/tracks/close`));
+sfuRouter.put('/sessions/:sessionId/renegotiate', (req, res) => sfuProxy(req, res, 'PUT', `/sessions/${req.params.sessionId}/renegotiate`));
+app.use('/sfu', sfuRouter);
+
+// O que quem compartilha anuncia pela sala quando publica no SFU: a sessão
+// dele e o nome de cada trilha, pra quem assistir puxar de lá.
+function sanitizeSfuInfo(sfu) {
+  if (!sfu || typeof sfu !== 'object' || typeof sfu.sessionId !== 'string') return null;
+  const okName = (v) => typeof v === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(v);
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(sfu.sessionId)) return null;
+  const tracks = {};
+  if (okName(sfu.tracks?.video)) tracks.video = sfu.tracks.video;
+  if (okName(sfu.tracks?.audio)) tracks.audio = sfu.tracks.audio;
+  if (!tracks.video) return null;
+  return { sessionId: sfu.sessionId, tracks };
+}
+
 function shortId(bytes = 4) {
   return crypto.randomBytes(bytes).toString('hex');
 }
@@ -138,7 +201,7 @@ async function ensureCertificate(certDir) {
 // Sala única: não existe mais "criar sala" — todo mundo que conecta entra
 // automaticamente aqui, como um servidor de verdade. Qualquer peer pode
 // começar a compartilhar a tela a qualquer momento.
-const peers = new Map(); // peerId -> { ws, name, sharing }
+const peers = new Map(); // peerId -> { ws, name, sharing, sfu }
 
 function handleConnection(ws) {
   ws.id = shortId();
@@ -161,13 +224,13 @@ function handleConnection(ws) {
 
       // Manda pro recém-chegado a lista de quem já está na sala (incluindo
       // quem já está compartilhando, pra ele já ver o botão "Assistir").
-      const existing = Array.from(peers.entries()).map(([id, p]) => ({ id, name: p.name, sharing: p.sharing }));
+      const existing = Array.from(peers.entries()).map(([id, p]) => ({ id, name: p.name, sharing: p.sharing, sfu: p.sfu }));
       send(ws, { type: 'peers', selfId: ws.id, peers: existing });
 
       // Avisa quem já estava na sala sobre o novo peer.
       peers.forEach((p) => send(p.ws, { type: 'peer-joined', id: ws.id, name, sharing: false }));
 
-      peers.set(ws.id, { ws, name, sharing: false });
+      peers.set(ws.id, { ws, name, sharing: false, sfu: null });
       return;
     }
 
@@ -191,9 +254,13 @@ function handleConnection(ws) {
     // "Assistir" (ver watchControl no lado do cliente).
     if (msg.type === 'sharing') {
       if (!peers.has(ws.id)) return;
+      // Com o SFU, vem junto a sessão/trilhas publicadas (ver sanitizeSfuInfo).
+      // Pode chegar de novo com sharing ainda true quando as trilhas mudam
+      // (ex: trocou de janela e agora tem áudio).
       const sharing = !!msg.sharing;
-      peers.get(ws.id).sharing = sharing;
-      peers.forEach((p) => send(p.ws, { type: 'peer-sharing', id: ws.id, sharing }));
+      const sfu = sharing ? sanitizeSfuInfo(msg.sfu) : null;
+      Object.assign(peers.get(ws.id), { sharing, sfu });
+      peers.forEach((p) => send(p.ws, { type: 'peer-sharing', id: ws.id, sharing, sfu }));
       return;
     }
 

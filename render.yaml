@@ -14,3 +14,10 @@ services:
         sync: false
       - key: CLOUDFLARE_TURN_API_TOKEN
         sync: false
+      # SFU da Cloudflare (Realtime → SFU; ver sfuProxy em server.js): quem
+      # compartilha envia a tela uma vez só e o SFU repassa a cada espectador.
+      # Sem elas, o app segue no modo mesh (uma conexão por espectador).
+      - key: CLOUDFLARE_REALTIME_APP_ID
+        sync: false
+      - key: CLOUDFLARE_REALTIME_APP_TOKEN
+        sync: false
