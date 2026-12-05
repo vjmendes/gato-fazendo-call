@@ -304,20 +304,61 @@ async function handleMessage(event) {
 // versão leve, se ele estiver vendo a gente em miniatura) e o que sacrificar
 // quando faltar banda/CPU. As chamadas são enfileiradas por peer porque
 // setParameters falha se duas rodarem em cima do mesmo getParameters.
+// --- Divisão entre vários espectadores ---
+// Cada espectador tem sua própria conexão, com sua própria codificação e seu
+// próprio envio: 5 pessoas assistindo em 1080p60 = 5 codificações e até
+// 5 × 8 Mbps de upload, e as conexões disputam o mesmo upload sem saber umas
+// das outras. Por isso, conforme o número de espectadores cresce, cada um
+// recebe uma fatia menor: o bitrate é dividido por um orçamento total, e a
+// partir de certo número os fps e a resolução também caem (o que alivia a
+// CPU/placa de vídeo, que é o gargalo mais comum). Miniaturas já são leves
+// e não entram na conta.
+const UPLOAD_BUDGET_BPS = 20_000_000;
+const MIN_VIEWER_BITRATE = 1_500_000;
+const VIEWER_STEPS = [ // a partir de N espectadores em tamanho normal
+  { viewers: 3, maxFps: 30, maxHeight: Infinity },
+  { viewers: 5, maxFps: 30, maxHeight: 720 },
+  { viewers: 8, maxFps: 24, maxHeight: 540 },
+];
+
+function fullViewerCount() {
+  let n = 0;
+  peerConnections.forEach((e) => { if (e.remoteWatching && !e.remoteSmall) n++; });
+  return n;
+}
+
+function perViewerEncoding() {
+  const preset = currentPreset();
+  const n = Math.max(1, fullViewerCount());
+  const step = [...VIEWER_STEPS].reverse().find((s) => n >= s.viewers);
+  const trackHeight = localStream?.getVideoTracks()[0]?.getSettings().height || preset.height || 1080;
+  const maxHeight = step ? step.maxHeight : Infinity;
+  return {
+    viewers: n,
+    maxBitrate: Math.min(preset.bitrate, Math.max(MIN_VIEWER_BITRATE, Math.floor(UPLOAD_BUDGET_BPS / n))),
+    maxFramerate: Math.min(preset.fps, step ? step.maxFps : Infinity),
+    scaleResolutionDownBy: Math.max(1, trackHeight / maxHeight),
+  };
+}
+
+// Recalcula a fatia de todo mundo — chamado quando alguém começa/para de
+// assistir ou muda entre miniatura e tamanho normal.
+function rebalanceSenders() {
+  peerConnections.forEach((entry) => applySenderParams(entry));
+}
+
 function applySenderParams(entry) {
   entry.paramsChain = (entry.paramsChain || Promise.resolve()).then(async () => {
     const sender = entry.videoSender;
     if (!sender || !sender.track) return;
     const params = sender.getParameters();
     if (!params.encodings || params.encodings.length === 0) return; // ainda não negociado; reaplica depois
-    const preset = currentPreset();
     const enc = params.encodings[0];
     if (entry.remoteSmall) {
       Object.assign(enc, THUMBNAIL_ENCODING);
     } else {
-      enc.maxBitrate = preset.bitrate;
-      enc.maxFramerate = preset.fps;
-      enc.scaleResolutionDownBy = 1;
+      const { maxBitrate, maxFramerate, scaleResolutionDownBy } = perViewerEncoding();
+      Object.assign(enc, { maxBitrate, maxFramerate, scaleResolutionDownBy });
     }
     params.degradationPreference = currentMode().degradation;
     try {
@@ -394,6 +435,7 @@ function withOpusStereo(description) {
 // estiver assistindo (pra eles verem quem mais está vendo junto).
 function broadcastViewerList() {
   if (!localStream) return;
+  rebalanceSenders(); // mudou quem assiste: redivide o orçamento de envio
   const names = Array.from(peerConnections.values())
     .filter((e) => e.remoteWatching)
     .map((e) => e.name);
@@ -496,7 +538,7 @@ async function ensurePeerConnection(peerId, name) {
     }
     if (data.viewControl) {
       entry.remoteSmall = !!data.viewControl.small;
-      applySenderParams(entry);
+      rebalanceSenders();
       return;
     }
     if (data.description) {
@@ -1115,7 +1157,11 @@ async function outboundStatsText() {
       // conexão fechando — ignora
     }
   }
-  return lines.length ? lines.join('\n') : 'Ninguém recebendo vídeo agora';
+  if (!lines.length) return 'Ninguém recebendo vídeo agora';
+  const share = perViewerEncoding();
+  const height = Math.round((localStream?.getVideoTracks()[0]?.getSettings().height || 0) / share.scaleResolutionDownBy);
+  lines.unshift(`${share.viewers} assistindo → cada um até ${(share.maxBitrate / 1e6).toFixed(1)} Mbps · ${share.maxFramerate}fps${height ? ` · ${height}p` : ''}`);
+  return lines.join('\n');
 }
 
 async function inboundStatsText(entry) {
